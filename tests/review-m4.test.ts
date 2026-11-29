@@ -54,9 +54,11 @@ describe('M4: deletes inside interpreter one-liners are visible', () => {
     })
   }
 
-  it('still allows python -m with a known read-only module', () => {
-    // 模块名不是文件，已知只读模块可以放行。
-    expect(parseCommand('python -m pytest').destructive).toBe(false)
+  it('allows a genuinely read-only python module but not project-code runners', () => {
+    expect(parseCommand('python -m json.tool').destructive).toBe(false)
+    expect(parseCommand('python -m pytest').destructive).toBe(true)
+    expect(parseCommand('python -m unittest').destructive).toBe(true)
+    expect(parseCommand('python -m compileall').destructive).toBe(true)
   })
 })
 

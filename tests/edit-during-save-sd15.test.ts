@@ -145,20 +145,16 @@ describe('SD-15: edits made during a save are not discarded', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     const { remote, release } = makeRemote({ retentionDays: 1, confirmFileCount: 5000 })
-    mod.__setRemoteForTest(remote)
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
 
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     await act(async () => {
       await new Promise((r) => setTimeout(r, 300))
@@ -197,6 +193,7 @@ describe('SD-15: edits made during a save are not discarded', () => {
      */
     const after = [...container.querySelectorAll('input')] as HTMLInputElement[]
     expect(after[1]?.value, '保存期间对 B 的编辑不能被丢弃').toBe('777')
+    expect(container.textContent ?? '', '新编辑的字段也必须提示尚未提交').toContain('保存期间还有新的修改尚未提交')
   })
 
   it('still clears the draft once the save round-trips', async () => {
@@ -207,10 +204,7 @@ describe('SD-15: edits made during a save are not discarded', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     // 这个 remote 不挂起，往返立即完成。
     const calls: MutateCall[] = []
@@ -234,13 +228,13 @@ describe('SD-15: edits made during a save are not discarded', () => {
         return { ok: true, value: { revision } }
       },
     }
-    mod.__setRemoteForTest(remote)
+
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     await act(async () => {
       await new Promise((r) => setTimeout(r, 300))
@@ -267,11 +261,13 @@ describe('SD-15: edits made during a save are not discarded', () => {
      * 结构性：回填必须是"合并"而不是"替换" —— 代码里应保留 `.draft` 键。
      */
     const { readFileSync } = await import('node:fs')
-    const src = readFileSync('src/client/index.tsx', 'utf8')
+    const src = readFileSync('src/client/index.tsx', 'utf8').replace(/\r\n?/g, '\n')
 
-    const at = src.indexOf("if (confirmed) {")
+    const at = src.indexOf('if (confirmed) {')
     expect(at).toBeGreaterThan(0)
-    const body = src.slice(at, at + 2200)
+    const end = src.indexOf('setMessage(', at)
+    expect(end, '应能找到确认块的提示分支').toBeGreaterThan(at)
+    const body = src.slice(at, end)
 
     expect(body, '回填应基于 prev 合并').toMatch(/setValues\(\(prev\)/)
     expect(body, '应保留草稿').toMatch(/endsWith\('\.draft'\)/)
@@ -292,11 +288,13 @@ describe('SD-15: edits made during a save are not discarded', () => {
      * 比较"，不再依赖"同字段有草稿"，所以这里按新判据断言。
      */
     const { readFileSync } = await import('node:fs')
-    const src = readFileSync('src/client/index.tsx', 'utf8')
+    const src = readFileSync('src/client/index.tsx', 'utf8').replace(/\r\n?/g, '\n')
 
     const at = src.indexOf('if (confirmed) {')
     expect(at, '应能找到回填分支').toBeGreaterThan(0)
-    const body = src.slice(at, at + 3000)
+    const end = src.indexOf('setMessage(', at)
+    expect(end, '应能找到确认块的提示分支').toBeGreaterThan(at)
+    const body = src.slice(at, end)
 
     // 单位分支必须存在，且用提交快照判断。
     expect(body, '应处理 .unit 键').toMatch(/endsWith\('\.unit'\)/)

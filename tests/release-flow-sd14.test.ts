@@ -100,7 +100,7 @@ describe('SD-14: release script breakpoints', () => {
      * 否则检查失败时远端已经变了 —— 那正是断点 3 让人卡在"tag 有了、
      * Release 没有"的原因。
      */
-    const pushAt = src.indexOf('"push", "origin"')
+    const pushAt = src.indexOf('run(releasePushArgs(tag))')
     expect(pushAt, '应能找到 push').toBeGreaterThan(0)
 
     const beforePush = src.slice(0, pushAt)

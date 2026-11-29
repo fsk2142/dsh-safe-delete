@@ -35,7 +35,7 @@ describe('R02: 读不到策略时状态是 unknown，不是 safe', () => {
   })
 
   it('reports safe when the policy is explicitly disabled', () => {
-    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: () => '0' })
+    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: () => '0', listVolumeKeys: () => ['HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{vol}'] })
     expect(r.status).toBe('safe')
     expect(r.risky).toBe(false)
   })
@@ -48,7 +48,7 @@ describe('R02: 读不到策略时状态是 unknown，不是 safe', () => {
      * 2026-11-05 第三轮复审 R01：这个区别现在由**类型**保证 ——
      * "确认不存在"是 `{ kind: 'missing' }`，`undefined` 已不再被接受。
      */
-    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: () => ({ kind: 'missing' }) })
+    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: () => ({ kind: 'missing' }), listVolumeKeys: () => ['HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{vol}'] })
     expect(r.status).toBe('safe')
   })
 

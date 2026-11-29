@@ -39,7 +39,7 @@ const DELETE_VERBS = [
  * `powershell -EncodedCommand <base64>`：命令内容静态看不到。这类构造不能当作
  * "安全"放行 —— 必须交给人看。返回 `true` 表示"看不清，请人判断"。
  */
-const OPAQUE_EXECUTION = [/-e(?:nc|ncodedcommand)\s+\S+/i, /frombase64string/i]
+const OPAQUE_EXECUTION = [/-e(?:c|n|nc|ncodedcommand)\s+\S+/i, /frombase64string/i]
 
 /**
  * 不经过"删除动词"表达删除的构造。
@@ -99,6 +99,66 @@ const DELETE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
 ]
 
 /**
+ * 去掉命令前的环境赋值与 `env` 启动器。
+ * 只识别词法上完整的赋值 token；赋值右侧的引号、空格与转义保持原样。
+ */
+function stripLeadingEnvironment(command: string): string {
+  let rest = command.trimStart()
+  rest = rest.replace(/^env(?:\s+|$)/i, '')
+  while (rest !== '') {
+    const name = /^[A-Za-z_][A-Za-z0-9_]*=/.exec(rest)
+    if (name === null) break
+
+    let i = name[0].length
+    let quote: "'" | '"' | null = null
+    let depth = 0
+    while (i < rest.length) {
+      const ch = rest[i] as string
+      if (quote !== null) {
+        if (ch === '\\' && quote === '"' && i + 1 < rest.length) {
+          i += 2
+          continue
+        }
+        if (ch === quote) quote = null
+        i += 1
+        continue
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch
+        i += 1
+        continue
+      }
+      if (ch === '\\' && i + 1 < rest.length) {
+        i += 2
+        continue
+      }
+      if (ch === '$' && rest[i + 1] === '(') {
+        depth += 1
+        i += 2
+        continue
+      }
+      if (ch === '(' && depth > 0) {
+        depth += 1
+        i += 1
+        continue
+      }
+      if (ch === ')' && depth > 0) {
+        depth -= 1
+        i += 1
+        continue
+      }
+      if (/\s/.test(ch) && depth === 0) break
+      i += 1
+    }
+
+    // 没有后续命令：这是普通赋值，不能剥离。
+    if (i >= rest.length) break
+    rest = rest.slice(i).trimStart()
+  }
+  return rest
+}
+
+/**
  * 拆开"执行一段字符串"的包装器，取出它要执行的命令。
  *
  * 覆盖：`cmd /c "…"`、`sh|bash|zsh -c "…"`、`powershell|pwsh -Command|-c "…"`、
@@ -108,7 +168,7 @@ const DELETE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
  * @returns 内层命令；不是包装器时返回 `null`。
  */
 function unwrapExecutedCommand(command: string): string | null {
-  const trimmed = command.trim()
+  const trimmed = stripLeadingEnvironment(command)
 
   // PowerShell / POSIX 的表达式求值：直接取第一个引号段的全部内容。
   const expression = /^(?:invoke-expression|iex|eval)\s+([\s\S]+)$/i.exec(trimmed)
@@ -118,11 +178,12 @@ function unwrapExecutedCommand(command: string): string | null {
 
   // `cmd /c ...`、`sh -c ...`、`powershell -Command ...` 等。
   const wrapper =
-    /^(?:cmd|sh|bash|zsh)\s+\/c\s+([\s\S]+)$/i.exec(trimmed) ??
-    /^(?:sh|bash|zsh)\s+-c\s+([\s\S]+)$/i.exec(trimmed) ??
-    /^(?:powershell|pwsh)(?:\.exe)?\s+(?:-command|-c|-encodedcommand)\s+([\s\S]+)$/i.exec(trimmed)
+    /^(?:cmd|sh|bash|zsh)(?:\.exe)?\s+\/c\s+([\s\S]+)$/i.exec(trimmed) ??
+    /^(?:sh|bash|zsh)(?:\.exe)?\s+(?:(?:-[A-Za-z]+|--[A-Za-z-]+)\s+)*-([A-Za-z]*c[A-Za-z]*)\s+([\s\S]+)$/i.exec(trimmed) ??
+    /^(?:powershell|pwsh)(?:\.exe)?\s+(?:(?:-[A-Za-z][A-Za-z0-9-]*|--[A-Za-z-]+)(?:\s+(?:Bypass|Restricted|AllSigned|RemoteSigned|Unrestricted))?\s+)*(?:-command|-c)\s+([\s\S]+)$/i.exec(trimmed)
   if (wrapper !== null) {
-    return stripOuterQuotes(wrapper[1]!.trim())
+    const body = wrapper[2] ?? wrapper[1]
+    return stripOuterQuotes((body ?? '').trim())
   }
 
   // 解释器内联脚本：`python -c '...'`、`node -e '...'`、`perl -e '...'`。
@@ -158,7 +219,25 @@ function stripOuterQuotes(text: string): string {
     return text.slice(1, -1)
   }
   return text
-}/**
+}
+
+/**
+ * 当前文本是否应按 shell/PowerShell 语法解释。
+ *
+ * 接口同时接收 shell 命令和 JS/Python 代码体，因此不能无条件把双斜杠或
+ * C 风格块注释当注释：前者可能是 URL/UNC，后者可能是 shell 路径通配。
+ * 代码声明是明确的非 shell 信号；其余按 shell 处理，保持既有保守默认值。
+ */
+function isShellCommandContext(command: string): boolean {
+  const trimmed = stripLeadingEnvironment(command)
+  if (trimmed === '') return false
+  if (trimmed.startsWith('//') || trimmed.startsWith('/*')) return false
+  return !/^(?:const|let|var|function|class|import|export|new|console\.|require\s*\(|fs\.|process\.|[A-Za-z_$][\w$]*\s*=)/.test(
+    trimmed,
+  )
+}
+
+/**
  * 去掉注释：注释里的删除字样不会被执行。
  *
  * 为什么要这一步：`// never run rm -rf here`、`# rm -rf the old build` 这些
@@ -203,6 +282,7 @@ function stripComments(command: string): string {
   let i = 0
   /** 当前所处的引号：`'`、`"` 或 `null`。 */
   let quote: "'" | '"' | null = null
+  const shellContext = isShellCommandContext(command)
 
   while (i < command.length) {
     const ch = command[i] as string
@@ -241,19 +321,38 @@ function stripComments(command: string): string {
       }
     }
 
-    // `//` 行注释。
-    if (ch === '/' && command[i + 1] === '/') {
+    // PowerShell 块注释：`<# ... #>`。支持嵌套，且不依赖语言包装器是否已被解包。
+    if (ch === '<' && command[i + 1] === '#') {
+      let depth = 1
+      let cursor = i + 2
+      while (cursor < command.length && depth > 0) {
+        if (command[cursor] === '<' && command[cursor + 1] === '#') {
+          depth += 1
+          cursor += 2
+          continue
+        }
+        if (command[cursor] === '#' && command[cursor + 1] === '>') {
+          depth -= 1
+          cursor += 2
+          continue
+        }
+        cursor += 1
+      }
+      if (depth === 0) {
+        out += ' '
+        i = cursor
+        continue
+      }
+    }
+
+    // `//` 行注释只属于代码语境。shell/PowerShell 中它可能是 URL、UNC 或普通参数。
+    if (!shellContext && ch === '/' && command[i + 1] === '/' && (i === 0 || /\s/.test(command[i - 1] as string))) {
       while (i < command.length && command[i] !== '\n') i += 1
       continue
     }
 
-    // `/* */` 块注释（可跨行）。
-    //
-    // **必须确认存在配对的 `*\/` 才当注释**（2026-11-01 修正）：
-    // 路径通配里也会出现 `/*` —— `rm -rf ./*`、`rm -rf /tmp/*`。
-    // 第一版（以及我这版最初的写法）一见到 `/*` 就开始吞，把目标吃成 `.`
-    // 或 `/tmp`，于是 glob 删除的目标被判成字面路径。
-    if (ch === '/' && command[i + 1] === '*') {
+    // C 风格块注释同样只属于代码语境；shell 路径里的 `/* ... */` 不是注释。
+    if (!shellContext && ch === '/' && command[i + 1] === '*') {
       const close = command.indexOf('*/', i + 2)
       if (close !== -1) {
         i = close + 2
@@ -261,7 +360,7 @@ function stripComments(command: string): string {
         out += ' '
         continue
       }
-      // 没有配对结束符：这是普通字符（多半是路径里的通配），原样保留。
+      // 没有配对结束符：这是普通字符，原样保留。
     }
 
     out += ch
@@ -1016,7 +1115,7 @@ function containsDeleteCommand(text: string): boolean {
   const segments = splitOutsideQuotes(text)
 
   for (const segment of segments) {
-    const tokens = tokenize(segment).map((t) => t.toLowerCase().replace(/^['"]|['"]$/g, ''))
+    const tokens = tokenize(stripLeadingEnvironment(segment)).map((t) => t.toLowerCase().replace(/^['"]|['"]$/g, ''))
 
     // 只看命令位：路径参数里恰好叫 `rm` 的文件不是删除命令。
     for (let i = 0; i < tokens.length; i += 1) {
@@ -1061,7 +1160,7 @@ function containsDeleteCommand(text: string): boolean {
 function innerHasCommandVerb(text: string): boolean {
   const segments = splitOutsideQuotes(text)
   for (const segment of segments) {
-    const tokens = tokenize(segment).map((t) => t.toLowerCase().replace(/^['"]|['"]$/g, ''))
+    const tokens = tokenize(stripLeadingEnvironment(segment)).map((t) => t.toLowerCase().replace(/^['"]|['"]$/g, ''))
     for (let i = 0; i < tokens.length; i += 1) {
       if (!isCommandPosition(tokens, i)) continue
       if (isDeleteVerb(tokens[i] ?? '')) return true
@@ -1147,21 +1246,12 @@ const PROVEN_READ_ONLY = new Set([
   'head',
   'tail',
   'wc',
-  'sort',
   'uniq',
   'grep',
   'egrep',
   'rg',
   'ag',
   'findstr',
-  /*
-   * `cp` / `copy` 只**读取**源、写入目标，不删除任何东西。
-   * 第六轮复审测过 `cp /tmp/rm /backup/`（源文件名含 rm）被误判。
-   *
-   * 注意 `mv` **不在此列** —— 它会移走原文件，语义上接近删除。
-   */
-  'cp',
-  'copy',
   /*
    * `find` 本身是只读查询。
    *
@@ -1223,11 +1313,8 @@ const PROVEN_READ_ONLY = new Set([
  * 所以这两个改为按子操作判断（见 `PROVEN_READ_ONLY_PY_SUBCOMMAND`）。
  */
 const PROVEN_READ_ONLY_PY_MODULE = new Set([
-  'pytest',
-  'unittest',
   'json.tool',
   'http.server',
-  'compileall',
   'pydoc',
 ])
 
@@ -1357,8 +1444,13 @@ const PROVEN_READ_ONLY_PKG = new Set([
  * @param next 紧邻的下一个 token（用于 `git` / `pnpm` 这类要看子命令的）。
  * @returns 能证明只读返回 true。
  */
-function isProvenReadOnlyCommand(token: string, next?: string): boolean {
+function isProvenReadOnlyCommand(token: string, next?: string, args: readonly string[] = []): boolean {
   const base = (token.split(/[\\/]/).pop() ?? token).replace(/\.(exe|com|cmd|bat)$/, '')
+  if (base === 'sort') {
+    return !args.some((arg) =>
+      /^(?:-[A-Za-z]*o|-[A-Za-z]*T|--output(?:=|$)|--temporary-directory(?:=|$)|--compress-program(?:=|$))/.test(arg),
+    )
+  }
   if (PROVEN_READ_ONLY.has(base)) return true
   if (base === 'git') {
     const sub = (next ?? '').toLowerCase()
@@ -1377,6 +1469,50 @@ function isProvenReadOnlyCommand(token: string, next?: string): boolean {
      */
     if (sub === '--version' || sub === '-v' || sub === '-version') return true
     return PROVEN_READ_ONLY_PKG.has(sub)
+  }
+  return false
+}
+
+/**
+ * 引号外是否存在输出重定向（`>` / `>>` / `>|`，含 `2>` 这类文件描述符形式）。
+ * 字符串里的 `echo "a > b"` 不是重定向；转义后的 `\>` 也不是。
+ */
+function hasOutputRedirection(text: string): boolean {
+  let quote: "'" | '"' | '`' | null = null
+  let parenDepth = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] as string
+    if (quote !== null) {
+      if (ch === '\\' && quote !== "'" && i + 1 < text.length) {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      i += 1
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      continue
+    }
+    if (ch === '(') {
+      parenDepth += 1
+      continue
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1
+      continue
+    }
+    if (ch === '>') {
+      // JS/TS 箭头函数 `() => {}` / `test('...', () => {})` 不是 shell 输出重定向。
+      if (i > 0 && text[i - 1] === '=' && (parenDepth > 0 || /\)\s*$/.test(text.slice(0, i - 1)))) {
+        continue
+      }
+      return true
+    }
   }
   return false
 }
@@ -1408,6 +1544,19 @@ function provenHarmless(segment: string, depth = 0): boolean {
   const text = segment.trim()
   if (text === '') return false
 
+  // 包装器内的脚本才是真正要证明的代码；不能只看外层引号外的容器方法。
+  const executed = unwrapExecutedCommand(text)
+  if (executed !== null) return provenHarmless(executed, depth + 1)
+
+  if (hasOutputRedirection(text)) return false
+  const commandTokens = tokenize(text)
+  if (
+    commandTokens.some((token) => /^-(?:exec|execdir|ok|okdir)(?:=|$)/i.test(token)) &&
+    (commandTokens[0]?.toLowerCase().endsWith('find') ?? false)
+  ) {
+    return false
+  }
+
   /*
    * ## 容器操作不是文件删除（2026-11-02 架构调整时发现）
    *
@@ -1427,6 +1576,7 @@ function provenHarmless(segment: string, depth = 0): boolean {
    * 这条要排在容器判定**之前**：`m.delete(system('x'))` 里的 `system`
    * 会被执行，不能因为外层是容器调用就放过。
    */
+  if (hasExecutionApi(text)) return false
   if (/\b(?:system|popen|execSync|spawnSync)\s*\(/i.test(text)) return false
 
   /*
@@ -1533,7 +1683,31 @@ function provenHarmless(segment: string, depth = 0): boolean {
    */
   // env with operands executes another program; only the bare query is safe.
   if (first === 'env') return tokens.length === 1
-  return isProvenReadOnlyCommand(first, tokens[1]?.toLowerCase())
+  return isProvenReadOnlyCommand(first, tokens[1]?.toLowerCase(), tokens.slice(1))
+}
+
+/**
+ * 嵌入代码里的进程执行 API。
+ *
+ * 容器删除只能证明外层 `.delete(...)` 不碰文件系统；参数仍会先求值。
+ * 因此 `m.delete(require('child_process').exec('rm ...'))` 不能被容器规则放行。
+ * 匹配前先抹掉字符串内容，避免把普通文本或 RegExp.exec 误判为进程执行。
+ */
+function hasExecutionApi(code: string): boolean {
+  // 保留 require 的模块名后再抹字符串，避免 `require('child_process').exec(...)`
+  // 因模块名被抹掉而漏判；外层字符串里的同名文本仍会被整体抹除。
+  const normalized = code.replace(
+    /\brequire\s*\(\s*(['"])(?:node:)?child_process\1\s*\)/gi,
+    'require(child_process)',
+  )
+  const blanked = blankQuotedContent(normalized)
+  return (
+    /\b(?:child_process|cp)\s*\)?\s*\.\s*(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\s*\(/i.test(blanked) ||
+    /(?:^|[^\w$.])(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\s*\(/i.test(blanked) ||
+    /\b(?:os\s*\.\s*system|os\s*\.\s*popen|subprocess\s*\.\s*(?:run|call|check_call|check_output|Popen)|Process\s*\.\s*Start)\s*\(/i.test(
+      blanked,
+    )
+  )
 }
 
 /**
@@ -1558,6 +1732,8 @@ function provenHarmless(segment: string, depth = 0): boolean {
  * @returns 只有容器删除返回 true。
  */
 function isContainerDeleteOnly(text: string): boolean {
+  if (hasExecutionApi(text)) return false
+
   /*
    * 常见的容器/缓存变量名与标准容器类。
    *
@@ -1567,15 +1743,16 @@ function isContainerDeleteOnly(text: string): boolean {
   const pattern =
     /\b(?:map|set|weakmap|weakset|cache\w*|\w*map|\w*set|\w*cache|m|s|registry|store|pool|queue|list|dict|tree|index|memo)\s*\.\s*delete\s*\(/gi
 
-  if (!pattern.test(text)) return false
+  const code = blankQuotedContent(text)
+  if (!pattern.test(code)) return false
 
   /*
    * 移除容器调用后，再检查是否还有删除痕迹。
    */
-  const without = text.replace(pattern, ' ')
+  const without = code.replace(pattern, ' ')
 
   if (containsDeleteCommand(without)) return false
-  if (hasCallStyleDelete(blankQuotedContent(without))) return false
+  if (hasCallStyleDelete(without)) return false
   if (tokenize(without).some((t) => isDeleteArgumentMarker(t))) return false
 
   return true
@@ -2060,7 +2237,20 @@ export function parseCommand(command: string): CommandVerdict {
 
   // 去掉注释（注释里的删除字样不会执行），再做转义归一化。
   // 两者都只影响判定，展示与拒绝理由仍用原始文本。
-  const text = normalizeObfuscation(stripComments(raw))
+  const analyzed = normalizeObfuscation(stripComments(raw))
+
+  // 环境赋值的值也可能先执行 `$(...)`/反引号；剥离赋值前必须单独证明这些替换无害。
+  for (const substitution of commandSubstitutions(analyzed)) {
+    if (
+      containsDeleteCommand(substitution) ||
+      tokenize(substitution).some((token) => isDeleteArgumentMarker(token)) ||
+      hasCallStyleDelete(blankQuotedContent(substitution))
+    ) {
+      return { destructive: true, kind: 'delete', confidence: 'identified', recursive: false, target: null }
+    }
+  }
+
+  const text = stripLeadingEnvironment(analyzed)
   const lower = text.toLowerCase()
   const tokens = tokenize(text)
 

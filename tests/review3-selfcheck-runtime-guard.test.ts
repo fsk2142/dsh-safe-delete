@@ -80,7 +80,7 @@ describe('自检：不可识别的读取结果必须判 unknown，不能抛错',
   it('still understands the recognised shapes', () => {
     expect(detectPermanentDeleteRisk({ platform: 'win32', readRegistry: (() => '1') as never }).status).toBe('risky')
     expect(
-      detectPermanentDeleteRisk({ platform: 'win32', readRegistry: (() => ({ kind: 'missing' })) as never }).status,
+      detectPermanentDeleteRisk({ platform: 'win32', readRegistry: (() => ({ kind: 'missing' })) as never, listVolumeKeys: () => ['HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{vol}'] }).status,
     ).toBe('safe')
     expect(
       detectPermanentDeleteRisk({
@@ -92,6 +92,7 @@ describe('自检：不可识别的读取结果必须判 unknown，不能抛错',
       detectPermanentDeleteRisk({
         platform: 'win32',
         readRegistry: (() => ({ kind: 'value', value: '0' })) as never,
+        listVolumeKeys: () => ['HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{vol}'],
       }).status,
     ).toBe('safe')
   })

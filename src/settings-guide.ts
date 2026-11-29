@@ -8,12 +8,15 @@
  * @module dsh-safe-delete/settings-guide
  */
 
+/** 命令层支持的文案语言；未知或缺失语言确定回退到中文。 */
+export type SettingGuideLocale = 'zh' | 'en'
+
 /** 一个可配置项的完整说明。 */
 export interface SettingGuide {
   /** 配置键（与 `Config` 中的字段一致）。 */
   key: string
   /** 单位（用于显示与解析）。 */
-  unit: 'bytes' | 'milliseconds' | 'percent' | 'count' | 'days' | 'boolean' | 'choice'
+  unit: 'bytes' | 'count' | 'days' | 'boolean' | 'choice'
   /** 一句话：它管什么。 */
   summary: string
   /** 调大 / 调小分别会发生什么。 */
@@ -32,7 +35,8 @@ const GB = 1024 * 1024 * 1024
 /**
  * 全部可配置项的说明。
  *
- * 顺序即 `/safe-delete config` 的展示顺序。
+ * 顺序即 `/safe-delete config` 的展示顺序。保留中文默认值，旧命令调用无需改动；
+ * 宿主取得语言后可通过 `settingGuides(locale)` / `guideOf(key, locale)` 取本地化视图。
  */
 export const SETTING_GUIDES: readonly SettingGuide[] = [
   {
@@ -99,9 +103,70 @@ export const SETTING_GUIDES: readonly SettingGuide[] = [
   },
 ]
 
-/** 按 key 查说明。 */
-export function guideOf(key: string): SettingGuide | undefined {
-  return SETTING_GUIDES.find((guide) => guide.key === key)
+type GuideText = Pick<SettingGuide, 'summary' | 'effect' | 'range'>
+
+/** 英文文案与中文默认文案分开保存，避免在运行期拼接句子。 */
+const ENGLISH_GUIDE_TEXT: Record<string, GuideText> = {
+  deleteDestination: {
+    summary:
+      'Choose whether deleted files go to the safe zone or directly to the system recycle bin. ' +
+      'The safe zone counts files and total size (large directories are slower), and enables ' +
+      'extra confirmation plus per-entry recovery. The recycle bin skips counting, but oversized ' +
+      'deletions are not confirmed and recovery happens in the system recycle bin.',
+    effect:
+      'recycle-bin: deletion is faster, but size/item-count confirmation and safe-zone statistics ' +
+      'are skipped, and recovery uses the system recycle bin. safe-zone: restores the default ' +
+      'confirmation thresholds and in-plugin recovery.',
+    range: 'safe-zone or recycle-bin; default safe-zone',
+  },
+  retentionDays: {
+    summary: 'How long deleted items stay in the safe zone. Expired items move to the system recycle bin; they are not permanently deleted.',
+    effect: 'Increase: items stay longer and use disk space longer. Decrease: items move to the recycle bin sooner.',
+    range: '1 to 365 days; default 1 day',
+  },
+  confirmFileCount: {
+    summary: 'Ask for extra confirmation when one deletion contains more than this many entries.',
+    effect: 'Increase: fewer large batches are interrupted. Decrease: confirmation is requested more often. 0 disables the item-count check.',
+    range: '0 or a positive integer; default 5000',
+  },
+  confirmBytes: {
+    summary: 'Ask for extra confirmation when one deletion exceeds this total size.',
+    effect: 'Increase: large-file deletions are interrupted less often. Decrease: confirmation is requested more often. 0 disables the size check.',
+    range: '0 or at least 1 MB; default 2 GB',
+  },
+  autoPrune: {
+    summary: 'Whether expired entries are cleaned automatically. When off, only manual cleanup removes them.',
+    effect: 'Off: the safe zone keeps growing; run /safe-delete clean yourself.',
+    range: 'on / off; default on',
+  },
+  blockShellDeletes: {
+    summary: 'Whether bare shell deletion commands (rm -rf, Remove-Item -Recurse, and similar) are intercepted.',
+    effect: 'Off: the model can delete files directly through the shell, without recovery.',
+    range: 'on / off; default on',
+  },
+  blockProtectedWrites: {
+    summary: 'Whether writes to boot-critical files (profile manifests, patch layers, lockfiles, node_modules) are intercepted.',
+    effect: 'Off: those files can be overwritten, which can prevent DSH from starting.',
+    range: 'on / off; default on',
+  },
+}
+
+/** 将宿主语言标签归一化；仅英语主标签命中英文，其余确定回退中文。 */
+export function settingGuideLocale(locale?: string): SettingGuideLocale {
+  return typeof locale === 'string' && locale.trim().toLowerCase().split(/[-_]/, 1)[0] === 'en'
+    ? 'en'
+    : 'zh'
+}
+
+/** 返回指定语言的全部说明；不传或未知语言为中文。 */
+export function settingGuides(locale?: string): readonly SettingGuide[] {
+  if (settingGuideLocale(locale) === 'zh') return SETTING_GUIDES
+  return SETTING_GUIDES.map((guide) => ({ ...guide, ...ENGLISH_GUIDE_TEXT[guide.key] }))
+}
+
+/** 按 key 查说明；宿主可传入当前语言标签。 */
+export function guideOf(key: string, locale?: string): SettingGuide | undefined {
+  return settingGuides(locale).find((guide) => guide.key === key)
 }
 
 /** 人类可读的体积。 */
@@ -117,34 +182,29 @@ export function humanBytes(bytes: number): string {
   return `${Number(value.toFixed(2))} ${units[index]}`
 }
 
-/** 人类可读的时长。 */
-export function humanDuration(ms: number): string {
-  if (ms < 60_000) return `${Math.round(ms / 1000)} 秒`
-  const minutes = ms / 60_000
-  if (minutes < 60) return `${Number(minutes.toFixed(1))} 分钟`
-  const hours = minutes / 60
-  if (hours < 24) return `${Number(hours.toFixed(2))} 小时`
-  return `${Number((hours / 24).toFixed(2))} 天`
-}
-
-/**
- * 把配置值格式化成带单位的可读文本。
- */
-export function formatSetting(guide: SettingGuide, value: unknown): string {
+/** 把配置值格式化成带单位的可读文本。 */
+export function formatSetting(guide: SettingGuide, value: unknown, locale?: string): string {
+  const language = settingGuideLocale(locale)
   if (guide.unit === 'boolean') return value === true ? 'on' : 'off'
-  if (guide.unit === 'choice') return typeof value === 'string' ? value : '(未设置)'
-  if (typeof value !== 'number' || !Number.isFinite(value)) return '(未设置)'
+  if (guide.unit === 'choice') {
+    if (typeof value === 'string') return value
+    return language === 'en' ? '(not set)' : '(未设置)'
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return language === 'en' ? '(not set)' : '(未设置)'
+  }
   switch (guide.unit) {
     case 'bytes':
       return humanBytes(value)
-    case 'milliseconds':
-      return humanDuration(value)
-    case 'percent':
-      return `${value}%`
     case 'days':
-      return `${value} 天`
+      return language === 'en'
+        ? `${value} ${value === 1 ? 'day' : 'days'}`
+        : `${value} 天`
     case 'count':
-      return value === 0 ? '0（不按条目数确认）' : `${value} 条`
+      if (value === 0) return language === 'en'
+        ? '0 (item-count confirmation disabled)'
+        : '0（不按条目数确认）'
+      return language === 'en' ? `${value} entries` : `${value} 条`
     default:
       return String(value)
   }
@@ -158,38 +218,49 @@ export type ParseSetting =
 /**
  * 解析用户输入的值。
  *
- * 支持带单位的写法（`20GB`、`500MB`、`2h`、`30min`），也支持纯数字
- * （按该字段的单位解释）。范围检查与说明里的 `range` 保持一致。
+ * 支持带单位的写法（`20GB`、`500MB`），也支持纯数字（按该字段的单位解释）。
+ * 范围检查与说明里的 `range` 保持一致；错误文案跟随宿主语言，未知语言回退中文。
  */
-export function parseSetting(guide: SettingGuide, raw: string): ParseSetting {
+export function parseSetting(guide: SettingGuide, raw: string, locale?: string): ParseSetting {
+  const language = settingGuideLocale(locale)
+  const localized = language === 'en' ? { ...guide, ...ENGLISH_GUIDE_TEXT[guide.key] } : guide
   const text = raw.trim()
-  if (text === '') return { ok: false, error: `需要一个值。${guide.summary}（范围：${guide.range}）` }
+  if (text === '') {
+    return language === 'en'
+      ? { ok: false, error: `A value is required. ${localized.summary} (Range: ${localized.range})` }
+      : { ok: false, error: `需要一个值。${localized.summary}（范围：${localized.range}）` }
+  }
 
   if (guide.unit === 'boolean') {
     const lowered = text.toLowerCase()
     if (['on', 'true', '1', 'yes', '开'].includes(lowered)) return { ok: true, value: true }
     if (['off', 'false', '0', 'no', '关'].includes(lowered)) return { ok: true, value: false }
-    return { ok: false, error: `只接受 on 或 off。${guide.summary}` }
+    return language === 'en'
+      ? { ok: false, error: `Only on or off is accepted. ${localized.summary}` }
+      : { ok: false, error: `只接受 on 或 off。${localized.summary}` }
   }
 
   if (guide.unit === 'choice') {
     const lowered = text.toLowerCase()
     const allowed = guide.choices ?? []
     if (allowed.includes(lowered)) return { ok: true, value: lowered }
-    return {
-      ok: false,
-      error: `只接受 ${allowed.join(' 或 ')}。${guide.summary}`,
-    }
+    return language === 'en'
+      ? { ok: false, error: `Accepted values: ${allowed.join(' or ')}. ${localized.summary}` }
+      : { ok: false, error: `只接受 ${allowed.join(' 或 ')}。${localized.summary}` }
   }
 
   const match = /^([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z%]*)$/.exec(text)
   if (match === null) {
-    return { ok: false, error: `无法解析 "${text}"。${guide.summary}（范围：${guide.range}）` }
+    return language === 'en'
+      ? { ok: false, error: `Cannot parse "${text}". ${localized.summary} (Range: ${localized.range})` }
+      : { ok: false, error: `无法解析 "${text}"。${localized.summary}（范围：${localized.range}）` }
   }
   const amount = Number(match[1])
   const suffix = (match[2] ?? '').toLowerCase()
   if (!Number.isFinite(amount) || amount < 0) {
-    return { ok: false, error: `值必须是非负数。（范围：${guide.range}）` }
+    return language === 'en'
+      ? { ok: false, error: `The value must be non-negative. (Range: ${localized.range})` }
+      : { ok: false, error: `值必须是非负数。（范围：${localized.range}）` }
   }
 
   if (guide.unit === 'bytes') {
@@ -201,53 +272,33 @@ export function parseSetting(guide: SettingGuide, raw: string): ParseSetting {
       : suffix === 'tb' ? 1024 ** 4
       : undefined
     if (factor === undefined) {
-      return { ok: false, error: `体积单位只接受 KB / MB / GB / TB（例如 20GB）。范围：${guide.range}` }
+      return language === 'en'
+        ? { ok: false, error: `Size units accept KB / MB / GB / TB (for example 20GB). Range: ${localized.range}` }
+        : { ok: false, error: `体积单位只接受 KB / MB / GB / TB（例如 20GB）。范围：${localized.range}` }
     }
     const bytes = Math.round(amount * factor)
     if (bytes > 0 && bytes < 1024 * 1024) {
-      return { ok: false, error: `太小了，至少 1MB。范围：${guide.range}` }
+      return language === 'en'
+        ? { ok: false, error: `Too small; enter at least 1 MB. Range: ${localized.range}` }
+        : { ok: false, error: `太小了，至少 1MB。范围：${localized.range}` }
     }
     return { ok: true, value: bytes }
   }
 
-  if (guide.unit === 'milliseconds') {
-    const factor =
-      suffix === '' || suffix === 'ms' ? 1
-      : suffix === 's' ? 1000
-      : suffix === 'min' ? 60_000
-      : suffix === 'h' ? 3_600_000
-      : suffix === 'd' ? 86_400_000
-      : undefined
-    if (factor === undefined) {
-      return { ok: false, error: `时长单位只接受 ms / s / min / h / d（例如 2h）。范围：${guide.range}` }
-    }
-    const ms = Math.round(amount * factor)
-    if (ms < 60_000) return { ok: false, error: `至少 1 分钟。范围：${guide.range}` }
-    return { ok: true, value: ms }
-  }
-
   if (guide.unit === 'days') {
     const days = Math.round(amount)
-    if (days < 1) return { ok: false, error: `至少 1 天。范围：${guide.range}` }
-    /*
-     * 上限与界面保持一致（界面表单是 min:1 max:365）。
-     *
-     * 两处不一致的后果是静默的：`/safe-delete config retentionDays 9999` 会成功，
-     * 而界面上根本填不进去。同一个参数不该有两个有效范围。
-     */
-    if (days > 365) return { ok: false, error: `最多 365 天。范围：${guide.range}` }
+    if (days < 1) return language === 'en'
+      ? { ok: false, error: `Enter at least 1 day. Range: ${localized.range}` }
+      : { ok: false, error: `至少 1 天。范围：${localized.range}` }
+    if (days > 365) return language === 'en'
+      ? { ok: false, error: `Enter at most 365 days. Range: ${localized.range}` }
+      : { ok: false, error: `最多 365 天。范围：${localized.range}` }
     return { ok: true, value: days }
   }
 
-  if (guide.unit === 'percent') {
-    if (amount < 0 || amount > 100) {
-      return { ok: false, error: `百分比必须在 0 到 100 之间。${guide.summary}` }
-    }
-    return { ok: true, value: Math.round(amount) }
-  }
-
-  // count
   const count = Math.round(amount)
-  if (count < 0) return { ok: false, error: `不能是负数。范围：${guide.range}` }
+  if (count < 0) return language === 'en'
+    ? { ok: false, error: `The value cannot be negative. Range: ${localized.range}` }
+    : { ok: false, error: `不能是负数。范围：${localized.range}` }
   return { ok: true, value: count }
 }

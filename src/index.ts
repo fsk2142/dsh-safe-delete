@@ -18,7 +18,7 @@
  */
 
 import fs from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -189,11 +189,43 @@ function resolveDshHome(): string {
 }
 
 /**
- * 从一个写入类工具调用里取出它要写的绝对路径。
+ * 解析写入目标的真实路径。
+ *
+ * 目标文件可能尚不存在（`write` 创建新文件），因此从目标逐级向上找最近存在的
+ * 祖先，realpath 后再拼回未存在的后缀。这样工作区里指向 profile/node_modules 的
+ * junction/symlink 别名不会被判成普通路径。悬空链接或权限错误直接抛错，由调用方
+ * fail-closed。
+ *
+ * @param resolved 已 `path.resolve` 的目标。
+ * @returns realpath 后的绝对路径。
+ */
+function realPathForWrite(resolved: string): string {
+  const suffix: string[] = []
+  let current = resolved
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current)
+      return path.join(real, ...suffix.reverse())
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      // 悬空链接不能按“文件不存在”继续往上拼；写它可能创建到链接目标。
+      const link = fs.lstatSync(current, { throwIfNoEntry: false })
+      if (link?.isSymbolicLink() === true) throw error
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+      const parent = path.dirname(current)
+      if (parent === current) throw error
+      suffix.push(path.basename(current))
+      current = parent
+    }
+  }
+}
+
+/**
+ * 从一个写入类工具调用里取出它要写的真实绝对路径。
  *
  * 已核实的参数字段：`write` / `edit` 用 `file_path`，`str_replace_editor` 用 `path`。
  *
- * @returns 目标路径；不是写入操作（例如 `str_replace_editor view`）或取不到路径时返回 `null`。
+ * @returns 目标真实路径；不是写入操作（例如 `str_replace_editor view`）或取不到路径时返回 `null`。
  */
 function writeTargetOf(toolName: string, args: Record<string, unknown> | undefined): string | null {
   if (args === undefined) return null
@@ -201,7 +233,7 @@ function writeTargetOf(toolName: string, args: Record<string, unknown> | undefin
   if (toolName === 'write' || toolName === 'edit') {
     const raw = args['file_path']
     if (typeof raw !== 'string' || raw === '') return null
-    return path.resolve(raw)
+    return realPathForWrite(path.resolve(raw))
   }
 
   if (toolName === 'str_replace_editor') {
@@ -210,7 +242,7 @@ function writeTargetOf(toolName: string, args: Record<string, unknown> | undefin
     if (command === 'view') return null
     const raw = args['path']
     if (typeof raw !== 'string' || raw === '') return null
-    return path.resolve(raw)
+    return realPathForWrite(path.resolve(raw))
   }
 
   return null
@@ -262,7 +294,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
    * `store.ts` 的钳制是数据完整性的最后一道关口（防手改配置），这里是显示与
    * 语义的统一。同一套边界，写两遍是刻意的：显示层不能依赖存储层的返回值。
    */
-  const retentionDays = Math.min(365, Math.max(1, numeric('retentionDays', 1)))
+  const retentionDays = (): number => Math.min(365, Math.max(1, numeric('retentionDays', 1)))
 
   // 关于审批：本插件**不自己调用** `ctx.approval`。
   //
@@ -283,6 +315,23 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
 
   /** 本次工具调用的审批快照；键是宿主在 pre-execute 与 execute 间传递的同一对象。 */
   const executionSnapshots = new WeakMap<object, DeleteExecutionSnapshot>()
+
+  /** 冻结模式选择器，防止审批后改写 match/olderThan/exclude 扩大授权范围。 */
+  const patternSelectors = (args: Record<string, unknown>): Pick<DeleteExecutionSnapshot, 'match' | 'olderThan' | 'exclude'> => ({
+    ...(typeof args['match'] === 'string' ? { match: args['match'] } : {}),
+    ...(typeof args['olderThan'] === 'string' ? { olderThan: args['olderThan'] } : {}),
+    ...(Array.isArray(args['exclude'])
+      ? { exclude: Object.freeze([...args['exclude']] as string[]) }
+      : {}),
+  })
+
+  /** 审批时冻结的配置值；执行时发现变化即要求重新审批。 */
+  const approvalConfig = () => ({
+    retentionDays: retentionDays(),
+    confirmFileCount: numeric('confirmFileCount', 5000),
+    confirmBytes: numeric('confirmBytes', 2 * 1024 * 1024 * 1024),
+    crossVolumeCopy: booleanOf('crossVolumeCopy', false),
+  })
 
   const requestApproval = async (): Promise<ApprovalOutcome> => 'allowed-once'
 
@@ -345,23 +394,27 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
     env,
     requestApproval,
     retentionDays,
-    autoPrune: booleanOf('autoPrune', true),
-    confirmFileCount: numeric('confirmFileCount', 5000),
-    confirmBytes: numeric('confirmBytes', 2 * 1024 * 1024 * 1024),
-    crossVolumeCopy: booleanOf('crossVolumeCopy', false),
+    autoPrune: () => booleanOf('autoPrune', true),
+    confirmFileCount: () => numeric('confirmFileCount', 5000),
+    confirmBytes: () => numeric('confirmBytes', 2 * 1024 * 1024 * 1024),
+    crossVolumeCopy: () => booleanOf('crossVolumeCopy', false),
     /*
      * 删除去向必须透传：不透传的话用户在设置页点的按钮毫无效果，
      * 删除永远走安全区 —— 一个只在文档里存在的开关。
      */
-    destination: normalizeDestination(unwrap(raw['deleteDestination'])),
+    destination: () => normalizeDestination(unwrap(raw['deleteDestination'])),
     /*
      * 永久删除风险在 apply 时算一次。命中时删除前必须问人 ——
      * 不接线的话 ctx.permanentDeleteRisk 永远是 undefined，
      * 检测函数会被 tree-shake 掉，README 的承诺就成了空话。
      */
     permanentDeleteRisk: readPermanentDeleteRisk,
-    executionSnapshot: (context) =>
-      context !== null && typeof context === 'object' ? executionSnapshots.get(context) : undefined,
+    executionSnapshot: (context) => {
+      if (context === null || typeof context !== 'object') return undefined
+      const snapshot = executionSnapshots.get(context)
+      if (snapshot !== undefined) executionSnapshots.delete(context)
+      return snapshot
+    },
     /*
      * 目录配额的下界不足以判定时去实测一次（2026-11-08）。
      *
@@ -423,13 +476,40 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
     // 只拦 `protected`，不拦 `confirm`：家目录里的普通文档可以照常编辑，
     // 那里只对**删除**要求授权。
     if (booleanOf('blockProtectedWrites', true)) {
-      const writeTarget = writeTargetOf(toolName, exec.arguments)
+      let writeTarget: string | null
+      try {
+        writeTarget = writeTargetOf(toolName, exec.arguments)
+      } catch (error) {
+        appendAudit(stateDir, {
+          event: 'block-write',
+          target: String(exec.arguments?.['file_path'] ?? exec.arguments?.['path'] ?? toolName),
+          tool: toolName,
+          detail: `write target could not be resolved safely: ${error instanceof Error ? error.message : String(error)}`,
+        })
+        return {
+          kind: 'deny',
+          reason:
+            'Blocked a write because its real path could not be resolved safely (for example, a dangling link or permission error). ' +
+            'Do not retry through another path; ask the user to inspect the target.',
+        }
+      }
       if (writeTarget !== null) {
         let classification
         try {
           classification = classifyPath(writeTarget, env)
-        } catch {
-          classification = undefined
+        } catch (error) {
+          appendAudit(stateDir, {
+            event: 'block-write',
+            target: writeTarget,
+            tool: toolName,
+            detail: `path classification failed: ${error instanceof Error ? error.message : String(error)}`,
+          })
+          return {
+            kind: 'deny',
+            reason:
+              'Blocked a write because the target path could not be classified safely. ' +
+              'Do not retry through another path; ask the user to inspect the target.',
+          }
         }
         if (classification === 'protected') {
           const attempts = recordDenial(writeTarget)
@@ -584,7 +664,9 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
           }
           executionSnapshots.set(exec, {
             destination: hookDestination,
+            ...approvalConfig(),
             ...(rootSnapshot === undefined ? {} : { root: rootSnapshot }),
+            ...patternSelectors(args),
             targets: [],
             pattern: true,
             gateApproved: true,
@@ -643,7 +725,9 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
         }
         executionSnapshots.set(exec, {
           destination: hookDestination,
+          ...approvalConfig(),
           ...(rootSnapshot === undefined ? {} : { root: rootSnapshot }),
+          ...patternSelectors(args),
           targets: [],
           pattern: true,
           gateApproved: true,
@@ -664,6 +748,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
         }
         executionSnapshots.set(exec, {
           destination: hookDestination,
+          ...approvalConfig(),
           targets: snapshots,
           gateApproved: true,
           recycleRiskApproved: false,
@@ -771,6 +856,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
       const remember = (gateApproved: boolean, recycleRiskApproved: boolean): void => {
         executionSnapshots.set(exec, {
           destination: hookDestination,
+          ...approvalConfig(),
           targets: plan.snapshots,
           gateApproved,
           recycleRiskApproved,
@@ -853,7 +939,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
         fileCount: plan.fileCount,
         bytes: plan.bytes,
         reasons: plan.reasons,
-        retentionDays,
+        retentionDays: retentionDays(),
         destination,
         statsOmitted: plan.statsOmitted === true,
       })
@@ -867,7 +953,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
             fileCount: plan.fileCount,
             bytes: plan.bytes,
             reasons: plan.reasons,
-            retentionDays,
+            retentionDays: retentionDays(),
             destination,
             statsOmitted: plan.statsOmitted === true,
             english: true,
@@ -875,7 +961,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
           zh:
             destination === 'recycle-bin'
               ? `删除${isBatch ? `这 ${plan.resolved.length} 项` : ''}${subject}？${plan.reasons.join('；')}。会直接移入系统回收站，取回要用回收站本身。`
-              : `删除${isBatch ? `这 ${plan.resolved.length} 项` : ''}${subject}？${plan.reasons.join('；')}。会移入安全区，${retentionDays} 天内可以取回。`,
+              : `删除${isBatch ? `这 ${plan.resolved.length} 项` : ''}${subject}？${plan.reasons.join('；')}。会移入安全区，${retentionDays()} 天内可以取回。`,
         },
       }
     }
@@ -1127,7 +1213,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
       | undefined
 
   /** 从宿主 settings 快照里取本插件的当前值。 */
-  const readSettings = (): Record<string, unknown> => {
+  const readSettings = (namespace = PLUGIN_NAMESPACE): Record<string, unknown> => {
     try {
       const described = settingsServiceOf()?.describe?.()
       const rows = Array.isArray(described)
@@ -1138,7 +1224,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
         if (row === null || typeof row !== 'object') continue
         const record = row as Record<string, unknown>
         const name = typeof record['ns'] === 'string' ? record['ns'] : record['id']
-        if (name !== PLUGIN_NAMESPACE) continue
+        if (name !== namespace) continue
         const value = record['value']
         return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
       }
@@ -1170,11 +1256,11 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
   }
 
   const commandAdapter: import('./commands').CommandDeps = {
-    delete: async (pathText, options) => {
+    delete: async (pathText, options, context) => {
       const result = await deletePath({ path: pathText, preview: options.preview }, {
         stateDir,
         env,
-        retentionDays,
+        retentionDays: retentionDays(),
         confirmFileCount: numeric('confirmFileCount', 5000),
         confirmBytes: numeric('confirmBytes', 2 * 1024 * 1024 * 1024),
         /*
@@ -1193,6 +1279,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
           crossVolumeCopy: booleanOf('crossVolumeCopy', false),
           /* 目录配额的下界不足以判定时，去把不确定变成确定（2026-11-08）。 */
           makeMeasureBounded: () => createSharedMeasure(),
+          permanentDeleteRisk: context?.permanentDeleteRisk ?? readPermanentDeleteRisk,
           /*
            * ## 斜杠命令没有审批通道，所以**明确拒绝**（2026-11-10 复审 D03）
            *
@@ -1222,10 +1309,10 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
         ok: true,
         text:
           result.kind === 'preview'
-            ? describePreview(result, retentionDays, normalizeDestination(unwrap(raw['deleteDestination'])))
+            ? describePreview(result, retentionDays(), normalizeDestination(unwrap(raw['deleteDestination'])))
             : result.kind === 'recycled'
               ? describeRecycled(result)
-              : describeMoved(result, retentionDays),
+              : describeMoved(result, retentionDays()),
       }
     },
     listSafeZone: async () => listSafeZone(stateDir),
@@ -1340,14 +1427,20 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
         `安全区目录：${stateDir}`,
         `条目数：${entries.length}`,
         `占用：${humanBytes(total)}`,
-        `保留期：${retentionDays} 天（到期移入系统回收站，不是永久删除）`,
+        `保留期：${retentionDays()} 天（到期移入系统回收站，不是永久删除）`,
         `自动清理：${booleanOf('autoPrune', true) ? '开（后台独立进程，不阻塞界面）' : '关'}`,
         `上次清理：${cleanup}`,
       ].join('\n')
     },
   }
 
-  registerCommands(ctx as never, commandAdapter)
+  /** 宿主语言偏好；未设置时由命令层确定性回退中文。 */
+  const hostLocale = (): string | undefined => {
+    const preference = readSettings('locale')['preference']
+    return typeof preference === 'string' ? preference : undefined
+  }
+
+  registerCommands(ctx as never, commandAdapter, readPermanentDeleteRisk, hostLocale)
 
   /*
    * 「立即清理」按钮的宿主侧响应。
@@ -1430,6 +1523,8 @@ function registerCommands(
     inject?: (services: string[], callback: (scoped: { commands?: CommandRegistry }) => void) => unknown
   },
   adapter: import('./commands').CommandDeps,
+  permanentDeleteRisk: () => import('./recycle').PermanentDeleteRisk,
+  locale: () => string | undefined,
 ): void {
   /** 真正做注册的那一步。 */
   const attach = (registry: CommandRegistry | undefined): void => {
@@ -1439,7 +1534,8 @@ function registerCommands(
       name: 'safe-delete',
       description: '安全删除：把文件移入安全区（可恢复），或管理安全区与配置（无参数看用法）',
       input: { hint: '<路径> | clean | config | list | restore <id> | status' },
-      handler: async ({ rawInput }: { rawInput: string }) => runCommand(rawInput, adapter),
+      handler: async ({ rawInput }: { rawInput: string }) =>
+        runCommand(rawInput, adapter, { permanentDeleteRisk, locale: locale() }),
     })
   }
 
@@ -1484,54 +1580,43 @@ const CLEAN_MARKER = 'last-clean-request.json'
  */
 const CLEAN_LOCK = 'clean.lock'
 
-/** 锁的存活上限：超过就视为上次异常退出的残留，强行接管。 */
-const CLEAN_LOCK_STALE_MS = 5 * 60 * 1000
-
 /**
  * 尝试获取跨代清理锁。
  *
  * 用 `wx`（独占创建）实现：文件已存在就失败，这是原子的，不需要额外的竞态处理。
+ * 与 `cleanup.lock` / `index.lock` 一样，**不自动接管陈旧锁**：接管协议无法保证
+ * 旧 owner 不会在之后删掉新 owner 的锁。锁内写入 owner token，释放时先核对 token。
  *
  * @param stateDir 安全区根目录。
- * @returns 拿到锁返回释放函数；已有别人持锁返回 `undefined`。
+ * @returns 拿到锁返回释放函数；已有别人持锁或锁损坏时返回 `undefined`。
  */
-async function acquireCleanLock(stateDir: string): Promise<(() => void) | undefined> {
+export async function acquireCleanLock(stateDir: string): Promise<(() => void) | undefined> {
   const lockPath = path.join(stateDir, CLEAN_LOCK)
+  const token = randomUUID()
   try {
     await fs.promises.mkdir(stateDir, { recursive: true })
-    await fs.promises.writeFile(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), {
-      encoding: 'utf8',
-      flag: 'wx',
-    })
-    return () => {
-      try {
-        fs.rmSync(lockPath, { force: true })
-      } catch {
-        /* 释放失败不影响正确性，锁会因过期被接管 */
-      }
-    }
+    await fs.promises.writeFile(
+      lockPath,
+      JSON.stringify({ pid: process.pid, at: Date.now(), token }),
+      { encoding: 'utf8', flag: 'wx' },
+    )
   } catch {
-    // 已存在 → 检查是否过期。过期就接管（上次进程崩溃留下的）。
-    try {
-      const stat = await fs.promises.stat(lockPath)
-      if (Date.now() - stat.mtimeMs > CLEAN_LOCK_STALE_MS) {
-        await fs.promises.writeFile(
-          lockPath,
-          JSON.stringify({ pid: process.pid, at: Date.now() }),
-          'utf8',
-        )
-        return () => {
-          try {
-            fs.rmSync(lockPath, { force: true })
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-    } catch {
-      /* 锁在检查途中消失：让下次 apply 重试即可 */
-    }
+    // 已存在、权限失败、锁损坏都不接管；下次按钮请求会再次尝试。
     return undefined
+  }
+
+  return () => {
+    try {
+      const raw = fs.readFileSync(lockPath, 'utf8')
+      const parsed = JSON.parse(raw) as { token?: unknown }
+      if (parsed.token !== token) return
+      fs.rmSync(lockPath, { force: true })
+    } catch {
+      /*
+       * 释放失败不改变所有权：锁会保留并由用户诊断。
+       * 这里绝不能按 mtime 覆写或无条件删除，否则可能删掉新 owner 的锁。
+       */
+    }
   }
 }
 

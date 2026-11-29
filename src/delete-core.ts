@@ -13,7 +13,7 @@
  * @module dsh-safe-delete/delete-core
  */
 
-import { lstatSync, statfsSync } from 'node:fs'
+import { lstatSync, statfsSync, statSync } from 'node:fs'
 import path from 'node:path'
 
 import { appendAudit } from './audit'
@@ -110,10 +110,16 @@ export interface DeleteContext {
   executionSnapshot?: DeleteExecutionSnapshot
 }
 
-/** 取当前永久删除风险；生产接线传惰性读取器，测试可传固定值。 */
-export function permanentRiskOf(ctx: Pick<DeleteContext, 'permanentDeleteRisk'>): PermanentDeleteRisk | undefined {
+/** 取当前永久删除风险；provider 缺失时按未知处理，绝不能默认为安全。 */
+export function permanentRiskOf(ctx: Pick<DeleteContext, 'permanentDeleteRisk'>): PermanentDeleteRisk {
   const value = ctx.permanentDeleteRisk
-  return typeof value === 'function' ? value() : value
+  return typeof value === 'function'
+    ? value()
+    : value ?? {
+        status: 'unknown',
+        risky: false,
+        reason: 'the permanent-delete risk provider is missing; whether the recycle bin is in effect is unknown',
+      }
 }
 
 /** 审批结果。 */
@@ -339,6 +345,17 @@ export function decideGate(
  *
  * 所以动手之前就要把这两件事说清楚。
  */
+export interface SpaceForecastContext {
+  stateDir: string
+  crossVolumeCopy?: boolean
+  /** 卷身份读取器；跟随 symlink，POSIX 的 `st_dev` 即挂载点身份。 */
+  statSync?: (target: string) => { dev: number }
+  /** 旧注入名兼容；`statSync` 存在时优先使用。 */
+  lstatSync?: (target: string) => { dev: number }
+  /** 文件系统容量读取器（测试可注入）。 */
+  statfsSync?: (target: string) => { bavail: number; bsize: number }
+}
+
 export interface SpaceForecast {
   /** 源与安全区是否真的在不同卷上（按盘符/挂载点判断，不看开关）。 */
   crossesVolumes: boolean
@@ -368,25 +385,54 @@ export interface SpaceForecast {
  */
 export async function forecastSpace(
   description: TargetDescription,
-  ctx: Pick<DeleteContext, 'stateDir' | 'crossVolumeCopy'>,
+  ctx: SpaceForecastContext,
   target: string,
 ): Promise<SpaceForecast> {
   /*
-   * 是否**真的**跨卷，要按两个路径的卷根判断，而不是看 `crossVolumeCopy` 开关。
+   * 是否**真的**跨卷，优先比较两侧设备/挂载身份；读不到时才回退到卷根判断。
+   * 开关本身不参与跨卷判定。
    *
    * 开关只表示"允许在需要时复制"，不表示这次就需要：源和安全区同盘时，
    * 即使开关打开也是 rename，一个字节都不复制。按开关判断会误报
    * "将占用 X GB"，而实际根本没占用 —— 假警报比不报更糟。
    */
-  const sourceRoot = path.parse(path.resolve(target)).root.toLowerCase()
-  const stateRoot = path.parse(path.resolve(ctx.stateDir)).root.toLowerCase()
-  const crossesVolumes = sourceRoot !== stateRoot
+  const readIdentity = ctx.statSync ?? ctx.lstatSync ?? statSync
+  const deviceOf = (value: string): number | undefined => {
+    try {
+      const dev = readIdentity(value).dev
+      return Number.isFinite(dev) ? dev : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const stateIdentity = (): { dev: number; path: string } | undefined => {
+    let current = ctx.stateDir
+    for (;;) {
+      const dev = deviceOf(current)
+      if (dev !== undefined) return { dev, path: current }
+      const absolute = path.resolve(current)
+      const parent = path.dirname(absolute)
+      if (parent === absolute) return undefined
+      current = parent
+    }
+  }
+  const sourceDevice = deviceOf(target)
+  const state = stateIdentity()
+  const stateDevice = state?.dev
+  const rootOf = (value: string): string => {
+    const windowsPath = /^[A-Za-z]:[\\\\/]/.test(value) || value.startsWith('\\\\\\\\')
+    const root = windowsPath ? path.win32.parse(value).root : path.parse(path.resolve(value)).root
+    return root.toLowerCase()
+  }
+  const crossesVolumes = sourceDevice !== undefined && stateDevice !== undefined
+    ? sourceDevice !== stateDevice
+    : rootOf(target) !== rootOf(ctx.stateDir)
 
   const copyBytes = crossesVolumes ? description.bytes : 0
   let freeBytes: number | undefined
   if (crossesVolumes) {
     try {
-      const stat = statfsSync(path.resolve(ctx.stateDir))
+      const stat = (ctx.statfsSync ?? statfsSync)(state?.path ?? path.resolve(ctx.stateDir))
       freeBytes = stat.bavail * stat.bsize
     } catch {
       /* statfs 在某些文件系统/平台不可用，取不到就当作未知 */

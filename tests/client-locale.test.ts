@@ -59,11 +59,8 @@ describe('settings form host localization', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = await import('../src/client/index') as unknown as {
-      __setRemoteForTest: (remote: unknown) => void
-      SafeZoneSettings: unknown
-    }
-    mod.__setRemoteForTest({
+    const { SafeZoneSettings } = await import('../src/client/index')
+    const remote = {
       describe: async () => ({
         ok: true,
         value: {
@@ -76,12 +73,15 @@ describe('settings form host localization', () => {
         },
       }),
       mutate: async () => ({ ok: true, value: { revision: 2 } }),
-    })
+    }
     const container = document.getElementById('root')!
     const root = createRoot(container)
     try {
       await act(async () => {
-        root.render(React.createElement(mod.SafeZoneSettings as never, { t: translator(en) }))
+        root.render(React.createElement(SafeZoneSettings as never, {
+          t: translator(en),
+          dependencies: { remote: remote as never },
+        }))
       })
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)) })
 
@@ -104,11 +104,10 @@ describe('settings form host localization', () => {
       })
       const save = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Save')!
       await act(async () => { save.click() })
-      expect(container.textContent).toContain('Enter a number at or above the minimum')
+      expect(container.textContent).toContain('Enter a value at or above the minimum')
       expect(container.textContent).not.toMatch(/[\u3400-\u9fff]/)
     } finally {
       await act(async () => { root.unmount() })
-      mod.__setRemoteForTest(undefined)
     }
   })
 })

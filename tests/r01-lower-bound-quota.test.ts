@@ -193,6 +193,7 @@ describe('R01: 批量删除对目录目标按 unknown 处理', () => {
       confirmBytes: 0,
       crossVolumeCopy: false,
       destination: 'recycle-bin',
+      permanentDeleteRisk: { status: 'safe', risky: false },
       requestApproval: async (text: string) => {
         asked.push(text)
         return 'rejected'

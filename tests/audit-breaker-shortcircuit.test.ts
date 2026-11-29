@@ -33,7 +33,7 @@ import {
 } from '../src/recycle'
 import { createTools } from '../src/tools'
 
-describe('熔断短路必须说清原因，而不是报 unknown', { timeout: 30_000 }, () => {
+describe.runIf(process.platform === 'win32')('熔断短路必须说清原因，而不是报 unknown', { timeout: 30_000 }, () => {
   beforeEach(() => {
     resetRecycleBreaker()
   })

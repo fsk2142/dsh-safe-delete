@@ -13,7 +13,15 @@ beforeEach(() => {
   source = join(root, 'source')
   mkdirSync(join(source, 'lib'), { recursive: true })
   writeFileSync(join(source, 'lib', 'index.js'), 'new build\n')
-  writeFileSync(join(source, 'package.json'), JSON.stringify({ name: 'dsh-safe-delete', version: '9.9.9', files: ['lib/'] }))
+  writeFileSync(join(source, 'lib', 'tools.js'), [
+    "import { rmSync } from 'node:fs'",
+    'export function moveToSystemRecycleBin(path) {',
+    '  rmSync(path, { recursive: true, force: true })',
+    '  return { ok: true }',
+    '}',
+    '',
+  ].join('\n'))
+  writeFileSync(join(source, 'package.json'), JSON.stringify({ name: 'dsh-safe-delete', version: '9.9.9', type: 'module', files: ['lib/'] }))
   writeFileSync(join(source, 'README.md'), 'new readme\n')
 })
 
@@ -66,6 +74,7 @@ describe('sync-install keeps the installed manifest current', () => {
     writeFileSync(join(source, 'package.json'), JSON.stringify({
       name: 'dsh-safe-delete',
       version: '9.9.9',
+      type: 'module',
       files: ['lib/', 'bin/', 'locale/'],
     }))
 

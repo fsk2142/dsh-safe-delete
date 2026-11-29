@@ -18,6 +18,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const USAGE = `dsh-safe-delete — move deletions into a recoverable safe zone
 
@@ -33,7 +34,8 @@ dsh-safe-delete prune --permanent --yes   Erase them irrecoverably
 
 Notes:
   delete refuses anything that needs interactive approval: a terminal has no
-  approval channel. Use /safe-delete inside DSH for those paths.
+  approval channel. Use the DSH safe_delete tool with an approval policy that
+  allows asking, or change the relevant configuration, then retry.
 
 Environment:
   DSH_HOME   DSH home directory (default: ~/.dsh)
@@ -46,6 +48,43 @@ function dshHome() {
   return path.join(os.homedir(), '.dsh')
 }
 
+/** 显式安全区覆盖；在子命令分派前统一剥离，避免选项值被当成位置参数。 */
+let stateDirOverride
+
+/**
+ * 从 argv 剥离全局 `--state-dir` 选项。
+ *
+ * 支持 `--state-dir value` 与 `--state-dir=value`，且允许出现在子命令前后。
+ * 返回值才是子命令真正应该看到的参数：例如
+ * `delete --state-dir C:\\zone target` 不能被解析成删除 `C:\\zone`。
+ *
+ * @param argv 原始参数。
+ * @returns 剥离后的参数；格式错误时抛出可操作的错误。
+ */
+function parseGlobalArgs(argv) {
+  const rest = []
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--state-dir') {
+      const value = argv[i + 1]
+      if (typeof value !== 'string' || value === '' || value.startsWith('--')) {
+        throw new Error('--state-dir requires a non-empty path value')
+      }
+      stateDirOverride = path.resolve(value)
+      i += 1
+      continue
+    }
+    if (arg.startsWith('--state-dir=')) {
+      const value = arg.slice('--state-dir='.length)
+      if (value === '') throw new Error('--state-dir requires a non-empty path value')
+      stateDirOverride = path.resolve(value)
+      continue
+    }
+    rest.push(arg)
+  }
+  return rest
+}
+
 /**
  * 状态目录（安全区）。
  *
@@ -55,27 +94,11 @@ function dshHome() {
  * 2. 插件配置里的 `stateDir`；
  * 3. `<DSH_HOME>/.dsh-safe-delete`。
  *
- * 第一版只有第 3 条。用户在插件里改过安全区位置后，CLI 会指向一个
- * **完全不同的目录**：`list` 说"空"、`delete` 往别处写。
- * DSH 起不来时 CLI 是唯一救援通道 —— 指错地方等于救援失效。
- *
  * @returns 安全区绝对路径。
  */
 function stateDir() {
-  // 1. 显式覆盖：从 argv 里找 `--state-dir <path>` 或 `--state-dir=<path>`。
-  const argv = process.argv.slice(2)
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]
-    if (arg === '--state-dir') {
-      const next = argv[i + 1]
-      if (typeof next === 'string' && next !== '') return path.resolve(next)
-    } else if (typeof arg === 'string' && arg.startsWith('--state-dir=')) {
-      const value = arg.slice('--state-dir='.length)
-      if (value !== '') return path.resolve(value)
-    }
-  }
+  if (stateDirOverride !== undefined) return stateDirOverride
 
-  // 2. 配置里的 stateDir。
   try {
     const configured = readConfigDefaults().stateDir
     if (typeof configured === 'string' && configured !== '') return path.resolve(configured)
@@ -83,7 +106,6 @@ function stateDir() {
     /* 读配置失败就退回默认 —— 下面会明确打印用的是哪个目录 */
   }
 
-  // 3. 默认位置。
   return path.join(dshHome(), '.dsh-safe-delete')
 }
 
@@ -280,6 +302,45 @@ function readConfigDefaults() {
 }
 
 /**
+ * 构造 CLI 与删除核心共用的执行上下文。
+ *
+ * 风险检测与有界测量都从生产模块取默认实现；参数注入只用于隔离测试，
+ * 正式 CLI 不会绕过系统策略检测，也不会复用跨调用的测量截止时间。
+ */
+export async function createCliDeleteContext(options) {
+  const { createSharedMeasure } = await import('../lib/describe.js')
+  const { detectPermanentDeleteRisk } = await import('../lib/recycle.js')
+  if (typeof detectPermanentDeleteRisk !== 'function') {
+    throw new Error('lib/recycle.js does not export detectPermanentDeleteRisk; rebuild dsh-safe-delete')
+  }
+  const cfg = options.config
+  const home = options.home ?? os.homedir()
+  const workdir = options.workdir ?? process.cwd()
+  const dshRoot = options.dshHome ?? dshHome()
+  const detectRisk = options.detectRisk ?? detectPermanentDeleteRisk
+  const makeMeasure = options.makeMeasure ?? createSharedMeasure
+  return {
+    stateDir: options.stateDir,
+    env: {
+      home,
+      workdir,
+      dshHome: dshRoot,
+      safeZoneDir: options.stateDir,
+    },
+    retentionDays: cfg.retentionDays,
+    confirmFileCount: cfg.confirmFileCount,
+    confirmBytes: cfg.confirmBytes,
+    crossVolumeCopy: cfg.crossVolumeCopy,
+    destination: cfg.deleteDestination,
+    permanentDeleteRisk: () => detectRisk(),
+    makeMeasureBounded: () => makeMeasure(),
+    // 终端没有 DSH 的工具审批通道：需要确认时一律拒绝。
+    requestApproval: async () => 'rejected',
+    now: options.now ?? (() => Date.now()),
+  }
+}
+
+/**
  * 从 patch 文本里切出某个插件的行（含它的 config 缩进块）。
  *
  * @param text patch 文件全文。
@@ -356,7 +417,7 @@ function humanBytes(bytes) {
 }
 
 async function main(argv) {
-  const [command, ...rest] = argv
+  const [command, ...rest] = parseGlobalArgs(argv)
 
   // 按需加载：插件入口带着 cordis 接线，一个只跑 `undo` 的命令行不该拉它进来。
   // 构建产物缺失时给出可操作的提示，而不是一个 ESM 解析栈。
@@ -548,47 +609,20 @@ async function main(argv) {
         return 2
       }
       const { deletePath, describeMoved, describePreview, describeRecycled } = await import('../lib/delete-core.js')
-      const { createSharedMeasure } = await import('../lib/describe.js')
       const cfg = readConfigDefaults()
       if (cfg.source !== 'file') process.stdout.write(`(${cfg.note})\n`)
       const result = await deletePath(
         { path: target, preview },
-        {
-          stateDir: stateDir(),
-          env: {
-            home: os.homedir(),
-            workdir: process.cwd(),
-            dshHome: dshHome(),
-            safeZoneDir: stateDir(),
-          },
-          // 用真实配置，不硬编码：用户把阈值改成 500 条时，CLI 也要按 500 判。
-          retentionDays: cfg.retentionDays,
-          confirmFileCount: cfg.confirmFileCount,
-          confirmBytes: cfg.confirmBytes,
-          crossVolumeCopy: cfg.crossVolumeCopy,
-          /*
-           * 删除去向必须传（2026-11-08）。缺了它 `deletePath` 一律走安全区 ——
-           * 用户设了 `recycle-bin` 却仍然被塞进插件安全区，两个选项等于一个。
-           */
-          destination: cfg.deleteDestination,
-          /*
-           * 目录配额的下界不足以判定时实测一次。
-           *
-           * 不传的话，回收站模式下**每个目录**都会被判 unknown → 需要审批，
-           * 而终端的审批通道恒拒绝 —— CLI 连一个几 MB 的目录都删不掉。
-           */
-          measureBounded: createSharedMeasure(),
-          // 终端里没有 DSH 的审批卡片：需要确认时一律拒绝，并提示改用插件内的命令。
-          requestApproval: async () => 'rejected',
-          now: () => Date.now(),
-        },
+        await createCliDeleteContext({ stateDir: stateDir(), config: cfg }),
       )
       if (!result.ok) {
         process.stderr.write(`${result.error}\n`)
         // 需要审批时给出可行的下一步，而不是只说「不行」。
         if (result.error.includes('needs approval') || result.error.includes('rejected')) {
           process.stderr.write(
-            '提示：这条路径需要人工确认，终端里没有审批通道。请在 DSH 里用 /safe-delete 完成。\n',
+            'This path needs approval, but the CLI has no approval channel. ' +
+              'Use the DSH safe_delete tool with an approval policy that allows asking, ' +
+              'or change the relevant configuration, then retry.\n',
           )
         }
         return 1
@@ -637,12 +671,29 @@ async function main(argv) {
   }
 }
 
-main(process.argv.slice(2)).then(
-  (code) => {
-    process.exitCode = code
-  },
-  (error) => {
-    process.stderr.write(`[dsh-safe-delete] ${error instanceof Error ? error.message : String(error)}\n`)
-    process.exitCode = 1
-  },
-)
+/** 解析真实路径；失败时退回绝对路径，Windows 再统一大小写。 */
+function canonicalPath(value) {
+  let resolved
+  try {
+    resolved = fs.realpathSync(value)
+  } catch {
+    resolved = path.resolve(value)
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+const invokedDirectly =
+  process.argv[1] !== undefined &&
+  canonicalPath(process.argv[1]) === canonicalPath(fileURLToPath(import.meta.url))
+
+if (invokedDirectly) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code
+    },
+    (error) => {
+      process.stderr.write(`[dsh-safe-delete] ${error instanceof Error ? error.message : String(error)}\n`)
+      process.exitCode = error instanceof Error && error.message.includes('--state-dir') ? 2 : 1
+    },
+  )
+}

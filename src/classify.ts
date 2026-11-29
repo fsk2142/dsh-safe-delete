@@ -11,6 +11,7 @@
 
 import os from 'node:os'
 import path from 'node:path'
+import { lstat, realpath } from 'node:fs/promises'
 
 import type { Classification } from './types'
 
@@ -53,23 +54,96 @@ const PROTECTED_PROFILE_FILES = [
 /** 受保护的 home 级文件名。 */
 const PROTECTED_HOME_FILES = ['cordis.patch.yml', 'settings.yaml'] as const
 
+/** 路径是否使用 Windows 语法（驱动器、UNC 或 NT 扩展前缀）。 */
+function isWindowsPathSyntax(p: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\') || p.startsWith('\\??\\')
+}
+
+/** 去掉 Windows 扩展前缀；扩展 UNC 转回普通 UNC。 */
+function stripWindowsPrefix(p: string): string {
+  if (p.slice(0, 8).toLowerCase() === '\\\\?\\unc\\') return `\\\\${p.slice(8)}`
+  if (p.startsWith('\\\\?\\')) return p.slice(4)
+  if (p.startsWith('\\??\\')) return p.slice(4)
+  return p
+}
+
+/** Windows 会忽略每个路径段末尾的点和空格。 */
+function trimWindowsSegments(p: string): string {
+  return p.replace(/[ .]+(?=[\\/]|$)/g, '').replace(/[\\/]{2,}/g, (match) =>
+    match.startsWith('\\\\') ? '\\\\' : path.win32.sep,
+  )
+}
+
+/** ADS 属于其基础文件；分级时必须保护 `file:stream` 与 `file::$DATA` 的 `file`。 */
+function stripNtfsAds(p: string): string {
+  const root = path.win32.parse(p).root
+  const rest = p.slice(root.length)
+  const colon = rest.indexOf(':')
+  return colon === -1 ? p : root + rest.slice(0, colon)
+}
+
+/** 按路径形态选择 path API，避免在 Linux 上误用 Windows 分隔符（或反之）。 */
+function pathApiFor(p: string): typeof path.win32 {
+  return process.platform === 'win32' || isWindowsPathSyntax(p) ? path.win32 : path.posix
+}
+
+/** 用与给定路径一致的语法拼接子路径。 */
+function joinLike(parent: string, child: string): string {
+  return pathApiFor(parent).join(parent, child)
+}
+
 /**
- * 路径规范化 + Windows 风格的大小写归一。
- *
- * ## 为什么导出
+ * 路径规范化 + Windows/APFS 风格的大小写归一。
  *
  * 这是"两个路径是否指同一位置"的唯一正确实现。`store.ts` 与
  * `delete-core.ts` 都需要它（2026-11-01 审查 SD-06：它们此前各自用
  * 区分大小写的 `startsWith`，在 Windows 上能被大写路径绕过）。
  *
- * 集中在一处，避免三份实现慢慢漂移。
- *
  * @param p 任意路径。
- * @returns 规范化后的绝对路径（Windows 上统一小写）。
+ * @returns 规范化后的绝对路径（Windows 与默认 APFS 语义下统一小写）。
  */
 export function normalize(p: string): string {
-  const resolved = path.resolve(p)
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  const windowsSyntax = process.platform === 'win32' || isWindowsPathSyntax(p)
+  const input = windowsSyntax ? stripWindowsPrefix(p) : p
+  const api = pathApiFor(input)
+  let resolved = api.resolve(input)
+  if (windowsSyntax) resolved = trimWindowsSegments(resolved)
+  return windowsSyntax || process.platform === 'darwin' ? resolved.toLowerCase() : resolved
+}
+
+/**
+ * 解析写入目标的真实路径；目标尚不存在时，解析最近已存在祖先并补回缺失后缀。
+ *
+ * `index.ts` 的写保护必须在分类前调用它，否则 `alias/package.json` 会绕过
+ * 指向 profile 的 symlink/junction。只有 `ENOENT`/`ENOTDIR` 才向上回溯；
+ * 权限等错误继续抛出，让调用方 fail-closed。
+ */
+export async function realpathWithExistingAncestor(target: string): Promise<string> {
+  const api = pathApiFor(target)
+  let current = api.resolve(target)
+  const missing: string[] = []
+
+  while (true) {
+    try {
+      const resolved = await realpath(current)
+      return missing.length === 0 ? resolved : api.join(resolved, ...missing)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+      let link: Awaited<ReturnType<typeof lstat>> | undefined
+      try {
+        link = await lstat(current)
+      } catch (statError) {
+        const statCode = (statError as NodeJS.ErrnoException).code
+        if (statCode !== 'ENOENT' && statCode !== 'ENOTDIR') throw statError
+      }
+      if (link?.isSymbolicLink() === true) throw error
+      const parent = api.dirname(current)
+      if (parent === current) throw error
+      missing.unshift(api.basename(current))
+      current = parent
+    }
+  }
 }
 
 /**
@@ -93,7 +167,7 @@ function isUnder(child: string, parent: string): boolean {
    *
    * 现在先归一化尾分隔符再拼。
    */
-  const prefix = p.endsWith(path.sep) ? p : p + path.sep
+  const prefix = /[\\/]$/.test(p) ? p : p + (p.includes('\\') ? '\\' : '/')
   return c.startsWith(prefix)
 }
 
@@ -102,7 +176,7 @@ function isUnder(child: string, parent: string): boolean {
  */
 function hasNodeModulesSegment(p: string): boolean {
   return normalize(p)
-    .split(path.sep)
+    .split(/[\\/]/)
     .includes('node_modules')
 }
 
@@ -113,16 +187,17 @@ function hasNodeModulesSegment(p: string): boolean {
  * @param env 分类事实。
  */
 export function classifyPath(absPath: string, env: ClassifyEnv): Classification {
-  const target = normalize(absPath)
+  const windowsSyntax = process.platform === 'win32' || isWindowsPathSyntax(absPath)
+  const target = normalize(windowsSyntax ? stripNtfsAds(stripWindowsPrefix(absPath)) : absPath)
   const home = normalize(env.home)
-  const dshHome = normalize(env.dshHome ?? path.join(env.home, '.dsh'))
+  const dshHome = normalize(env.dshHome ?? joinLike(env.home, '.dsh'))
   // 安全区可能被配置到任意位置（`stateDir`），所以由调用方显式告知，
   // 不能只按 `<dshHome>/.dsh-safe-delete` 猜 —— 猜错就等于让插件自己的状态目录
   // 暴露在写入/删除通道下。
-  const safeZone = normalize(env.safeZoneDir ?? path.join(env.dshHome ?? path.join(env.home, '.dsh'), '.dsh-safe-delete'))
+  const safeZone = normalize(env.safeZoneDir ?? joinLike(env.dshHome ?? joinLike(env.home, '.dsh'), '.dsh-safe-delete'))
 
-  // 1. 安全区自身：永不允许被删除。
-  if (isUnder(target, safeZone)) return 'protected'
+  // 1. 安全区自身：永不允许被删除；删除其祖先也会一并抹掉可恢复条目。
+  if (isUnder(target, safeZone) || isUnder(safeZone, target)) return 'protected'
 
   /*
    * 2. 安装目录与 node_modules：**必须在临时目录豁免之前**。
@@ -154,9 +229,7 @@ export function classifyPath(absPath: string, env: ClassifyEnv): Classification 
    * 安全区根同理：目标是 `dshHome` 的祖先时，移动它会连安全区一起搬走 ——
    * 那会让所有可恢复的条目一起消失。
    */
-  if (env.dshHome !== undefined && env.dshHome !== '') {
-    if (isUnder(env.dshHome, target)) return 'protected'
-  }
+  if (isUnder(dshHome, target)) return 'protected'
   if (hasNodeModulesSegment(target)) return 'protected'
 
   // 3. 系统临时目录：豁免。
@@ -168,10 +241,11 @@ export function classifyPath(absPath: string, env: ClassifyEnv): Classification 
   if (isUnder(target, tmp)) return 'free'
 
   // 4. profile 下的清单类文件。
-  const profilesRoot = path.join(dshHome, 'profiles')
+  const profilesRoot = joinLike(dshHome, 'profiles')
   if (isUnder(target, profilesRoot)) {
-    const base = path.basename(target)
-    const parent = path.basename(path.dirname(target))
+    const api = pathApiFor(target)
+    const base = api.basename(target)
+    const parent = api.basename(api.dirname(target))
     // `<dshHome>/profiles/<name>/<file>` 或更深层同名的清单文件都不许删。
     if ((PROTECTED_PROFILE_FILES as readonly string[]).includes(base)) {
       return 'protected'
@@ -183,7 +257,7 @@ export function classifyPath(absPath: string, env: ClassifyEnv): Classification 
 
   // 6. home 级清单/设置。
   if (isUnder(target, dshHome)) {
-    const base = path.basename(target)
+    const base = pathApiFor(target).basename(target)
     if ((PROTECTED_HOME_FILES as readonly string[]).includes(base)) return 'protected'
     // `<dshHome>` 下的其他内容（sessions / storages / 插件数据）视为 confirm。
     return 'confirm'

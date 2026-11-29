@@ -74,15 +74,15 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
    *   - 自建 remote 需要 typert 生成器的整套分析管线（tsconfig.host/client +
    *     双面模型 + 产物发布），对一个按钮而言成本过高。
    *
-   * 但宿主自带一条通道：**配置写入会触发 HMR 重载插件**，`apply` 因此重跑。
-   * 于是把这个字段当信号灯：
+   * 但宿主自带一条通道：**volatile 配置更新会发出 `loader/volatile-update(paths)`**，
+   * 不必重跑 `apply`。于是把这个字段当信号灯：
    *
    *   1. 用户点按钮 → 客户端写入当前时间戳；
-   *   2. HMR 检测到配置变化 → 卸载并重新 apply 本插件；
-   *   3. apply 发现时间戳比上次执行的新 → 跑一次清理（过期条目移入回收站）。
+   *   2. 宿主提交 volatile 引用并发出事件；
+   *   3. 宿主监听事件，发现时间戳比上次执行的新 → 跑一次清理。
    *
-   * 代价：点按钮会让插件重载一次（几十毫秒），期间工具短暂不可用。对手动清理
-   * 这种低频操作可以接受。
+   * 代价：清理请求与配置保存共用一条设置通道；保存冲突时客户端会保留请求，
+   * 解决冲突后重试，不会把“已提交”误报成“已清理”。
    */
   cleanRequestedAt: z<number, number, "volatile-defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
@@ -151,15 +151,15 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
    *   - 自建 remote 需要 typert 生成器的整套分析管线（tsconfig.host/client +
    *     双面模型 + 产物发布），对一个按钮而言成本过高。
    *
-   * 但宿主自带一条通道：**配置写入会触发 HMR 重载插件**，`apply` 因此重跑。
-   * 于是把这个字段当信号灯：
+   * 但宿主自带一条通道：**volatile 配置更新会发出 `loader/volatile-update(paths)`**，
+   * 不必重跑 `apply`。于是把这个字段当信号灯：
    *
    *   1. 用户点按钮 → 客户端写入当前时间戳；
-   *   2. HMR 检测到配置变化 → 卸载并重新 apply 本插件；
-   *   3. apply 发现时间戳比上次执行的新 → 跑一次清理（过期条目移入回收站）。
+   *   2. 宿主提交 volatile 引用并发出事件；
+   *   3. 宿主监听事件，发现时间戳比上次执行的新 → 跑一次清理。
    *
-   * 代价：点按钮会让插件重载一次（几十毫秒），期间工具短暂不可用。对手动清理
-   * 这种低频操作可以接受。
+   * 代价：清理请求与配置保存共用一条设置通道；保存冲突时客户端会保留请求，
+   * 解决冲突后重试，不会把“已提交”误报成“已清理”。
    */
   cleanRequestedAt: z<number, number, "volatile-defined">;
 }>>, "plain">;
@@ -217,6 +217,17 @@ export interface PluginContext {
  * 插件入口。任何注册异常都在这里被吞掉并记日志 —— 见文件头「fail-soft」。
  */
 export declare function apply(ctx: PluginContext, config?: SafeDeleteConfig): void;
+/**
+ * 尝试获取跨代清理锁。
+ *
+ * 用 `wx`（独占创建）实现：文件已存在就失败，这是原子的，不需要额外的竞态处理。
+ * 与 `cleanup.lock` / `index.lock` 一样，**不自动接管陈旧锁**：接管协议无法保证
+ * 旧 owner 不会在之后删掉新 owner 的锁。锁内写入 owner token，释放时先核对 token。
+ *
+ * @param stateDir 安全区根目录。
+ * @returns 拿到锁返回释放函数；已有别人持锁或锁损坏时返回 `undefined`。
+ */
+export declare function acquireCleanLock(stateDir: string): Promise<(() => void) | undefined>;
 /**
  * 钩子层的「这次删除会不可恢复」判定。
  *

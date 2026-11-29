@@ -6,6 +6,13 @@ import { describeTarget } from '../src/describe'
 import { createTools } from '../src/tools'
 import { scratchDir } from './support/tmpdir'
 
+const APPROVAL_CONFIG = {
+  retentionDays: 1,
+  confirmFileCount: 0,
+  confirmBytes: 0,
+  crossVolumeCopy: false,
+}
+
 function snapshotFor(target: string) {
   const st = lstatSync(target)
   const description = describeTarget(target)
@@ -68,7 +75,7 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
     const tool = toolFor({
       stateDir: state,
       workdir: work,
-      snapshot: { destination: 'recycle-bin', targets: [snapshotFor(file)], gateApproved: false, recycleRiskApproved: false },
+      snapshot: { destination: 'recycle-bin', ...APPROVAL_CONFIG, targets: [snapshotFor(file)], gateApproved: false, recycleRiskApproved: false },
       recyclerMany: (paths) => {
         recycled = true
         return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
@@ -95,7 +102,7 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
     const tool = toolFor({
       stateDir: state,
       workdir: work,
-      snapshot: { destination: 'recycle-bin', targets: [snapshotFor(file)], gateApproved: false, recycleRiskApproved: true },
+      snapshot: { destination: 'recycle-bin', ...APPROVAL_CONFIG, targets: [snapshotFor(file)], gateApproved: false, recycleRiskApproved: true },
       recyclerMany: (paths) => {
         recycled = true
         return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
@@ -123,7 +130,7 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
     const tool = toolFor({
       stateDir: state,
       workdir: work,
-      snapshot: { destination: 'recycle-bin', targets: [approved], gateApproved: true, recycleRiskApproved: true },
+      snapshot: { destination: 'recycle-bin', ...APPROVAL_CONFIG, targets: [approved], gateApproved: true, recycleRiskApproved: true },
       recyclerMany: (paths) => {
         recycled = true
         return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
@@ -169,7 +176,7 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
         recycled = true
         return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
       },
-      executionSnapshot: () => ({ targets: [snapshotFor(file)], gateApproved: true, recycleRiskApproved: true, destination: 'recycle-bin' }),
+      executionSnapshot: () => ({ ...APPROVAL_CONFIG, targets: [snapshotFor(file)], gateApproved: true, recycleRiskApproved: true, destination: 'recycle-bin' }),
     } as never).find((t) => t.name === 'safe_delete')!
 
     const result = await tool.execute({ path: file })
@@ -202,7 +209,7 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
         for (const p of paths) rmSync(p)
         return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
       },
-      executionSnapshot: () => ({ targets: [snapshotFor(real)], gateApproved: false, recycleRiskApproved: false, destination: 'recycle-bin' }),
+      executionSnapshot: () => ({ ...APPROVAL_CONFIG, targets: [snapshotFor(real)], gateApproved: false, recycleRiskApproved: false, destination: 'recycle-bin' }),
     } as never).find((t) => t.name === 'safe_delete')!
 
     const result = await tool.execute({ paths: [real, missing] })
@@ -228,6 +235,7 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
       workdir: work,
       snapshot: {
         destination: 'recycle-bin',
+        ...APPROVAL_CONFIG,
         targets: [snapshotFor(a), snapshotFor(b)],
         gateApproved: true,
         recycleRiskApproved: false,

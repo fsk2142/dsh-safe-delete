@@ -1,9 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { decideGate, deletePath, type DeleteContext } from '../src/delete-core'
 import { listSafeZone, restoreFromSafeZone } from '../src/store'
-const workspace = 'C:/Users/FSK/Documents/Codex/2026-11-01/c-work-dsh-plug-in-dsh-3/work'
+const workspace = tmpdir()
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function fixture() {

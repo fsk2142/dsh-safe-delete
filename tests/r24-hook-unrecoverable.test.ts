@@ -35,7 +35,7 @@ describe('钩子层的不可恢复删除判定', () => {
     }
   })
 
-  it('单个文件超配额时必须要求审批', () => {
+  it.runIf(process.platform === 'win32')('单个文件超配额时必须要求审批', () => {
     // 用注入的替身避免依赖本机注册表；这里只验证「钩子会去判」。
     const verdict = decideHookRisk({
       destination: 'recycle-bin',

@@ -13,21 +13,36 @@
  * @module dsh-safe-delete/commands
  */
 
+import type { PermanentDeleteRisk } from './recycle'
 import {
   SETTING_GUIDES,
   formatSetting,
   guideOf,
   parseSetting,
+  settingGuideLocale,
+  settingGuides,
   type SettingGuide,
 } from './settings-guide'
 
 /** 命令执行结果（与宿主 `commands` 契约一致）。 */
 export type CommandReply = { kind: 'success' | 'error'; text: string }
 
+/** 每次命令调用可变的执行上下文；不进入会话日志。 */
+export interface CommandExecutionContext {
+  /** 回收站策略读取器；由插件入口按调用注入。 */
+  permanentDeleteRisk?: () => PermanentDeleteRisk
+  /** 宿主 settings 中的 locale.preference；缺失时确定性回退中文。 */
+  locale?: string
+}
+
 /** 命令可用的依赖。 */
 export interface CommandDeps {
   /** 执行一次删除（已绑定 stateDir / env / 审批）。 */
-  delete: (path: string, options: { preview: boolean }) => Promise<{ ok: boolean; text: string }>
+  delete: (
+    path: string,
+    options: { preview: boolean },
+    context?: CommandExecutionContext,
+  ) => Promise<{ ok: boolean; text: string }>
   /** 列出安全区条目（简版）。 */
   listSafeZone: () => Promise<readonly { id: string; originalPath: string; expiresAt: number }[]>
   /** 按 id 取回一项。 */
@@ -95,36 +110,45 @@ const HELP = `安全删除 —— 把删除变成可撤销的操作
 export function renderConfigList(
   values: Record<string, unknown>,
   guides: readonly SettingGuide[] = SETTING_GUIDES,
+  locale?: string,
 ): string {
-  const lines: string[] = ['可配置项（改法：/safe-delete config <项> <值>）', '']
+  const language = settingGuideLocale(locale)
+  const lines: string[] = language === 'en'
+    ? ['Configurable items (change with /safe-delete config <key> <value>)', '']
+    : ['可配置项（改法：/safe-delete config <项> <值>）', '']
   for (const guide of guides) {
     const raw = values[guide.key]
     const value = raw === undefined ? guide.defaultValue : raw
-    lines.push(`${guide.key}  =  ${formatSetting(guide, value)}`)
-    lines.push(`  作用：${guide.summary}`)
-    lines.push(`  影响：${guide.effect}`)
-    lines.push(`  范围：${guide.range}`)
+    lines.push(`${guide.key}  =  ${formatSetting(guide, value, locale)}`)
+    lines.push(language === 'en' ? `  Purpose: ${guide.summary}` : `  作用：${guide.summary}`)
+    lines.push(language === 'en' ? `  Impact: ${guide.effect}` : `  影响：${guide.effect}`)
+    lines.push(language === 'en' ? `  Range: ${guide.range}` : `  范围：${guide.range}`)
     lines.push('')
   }
-  lines.push('示例：')
-  lines.push('  /safe-delete config confirmBytes 512MB  超过 512 MB 的删除要确认')
-  lines.push('  /safe-delete config confirmFileCount 100 超过 100 条的删除要确认')
+  lines.push(language === 'en' ? 'Examples:' : '示例：')
+  lines.push(language === 'en'
+    ? '  /safe-delete config confirmBytes 512MB  confirm deletions above 512 MB'
+    : '  /safe-delete config confirmBytes 512MB  超过 512 MB 的删除要确认')
+  lines.push(language === 'en'
+    ? '  /safe-delete config confirmFileCount 100  confirm deletions above 100 entries'
+    : '  /safe-delete config confirmFileCount 100 超过 100 条的删除要确认')
   return lines.join('\n')
 }
 
 /** 渲染单个配置项的详情（用于 `config <key>` 无值时）。 */
-export function renderConfigDetail(guide: SettingGuide, values: Record<string, unknown>): string {
+export function renderConfigDetail(guide: SettingGuide, values: Record<string, unknown>, locale?: string): string {
   const raw = values[guide.key]
   const value = raw === undefined ? guide.defaultValue : raw
+  const english = settingGuideLocale(locale) === 'en'
   return [
-    `${guide.key} = ${formatSetting(guide, value)}（当前）`,
+    `${guide.key} = ${formatSetting(guide, value, locale)}${english ? ' (current)' : '（当前）'}`,
     '',
-    `作用：${guide.summary}`,
-    `影响：${guide.effect}`,
-    `范围：${guide.range}`,
-    `默认：${formatSetting(guide, guide.defaultValue)}`,
+    english ? `Purpose: ${guide.summary}` : `作用：${guide.summary}`,
+    english ? `Impact: ${guide.effect}` : `影响：${guide.effect}`,
+    english ? `Range: ${guide.range}` : `范围：${guide.range}`,
+    english ? `Default: ${formatSetting(guide, guide.defaultValue, locale)}` : `默认：${formatSetting(guide, guide.defaultValue, locale)}`,
     '',
-    `改法：/safe-delete config ${guide.key} <值>`,
+    english ? `Change with: /safe-delete config ${guide.key} <value>` : `改法：/safe-delete config ${guide.key} <值>`,
   ].join('\n')
 }
 
@@ -204,6 +228,17 @@ function stripStandaloneFlag(text: string, flag: string): { text: string; remove
   return { text: out, removed }
 }
 
+/** 只移除路径首尾各一层匹配引号；内部空格、反斜杠与转义原样保留。 */
+function stripOuterPathQuotes(text: string): string {
+  const trimmed = text.trim()
+  if (trimmed.length < 2) return trimmed
+  const first = trimmed[0]
+  const last = trimmed[trimmed.length - 1]
+  return (first === "'" || first === '"') && last === first
+    ? trimmed.slice(1, -1)
+    : trimmed
+}
+
 /**
  * 判断输入是子命令还是路径。
  *
@@ -225,8 +260,13 @@ function splitCommand(rawInput: string): { verb: string; rest: string } {
  *
  * @param rawInput 斜杠后的全部输入。
  * @param deps 依赖。
+ * @param context 本次调用的执行上下文（风险 provider 等）。
  */
-export async function runCommand(rawInput: string, deps: CommandDeps): Promise<CommandReply> {
+export async function runCommand(
+  rawInput: string,
+  deps: CommandDeps,
+  context: CommandExecutionContext = {},
+): Promise<CommandReply> {
   const { verb, rest } = splitCommand(rawInput)
 
   // 完全无输入：帮助。
@@ -331,35 +371,48 @@ export async function runCommand(rawInput: string, deps: CommandDeps): Promise<C
 
   if (verb === 'config') {
     const values = await deps.readConfig()
-    if (rest === '') return { kind: 'success', text: renderConfigList(values) }
+    const locale = context.locale
+    const guides = settingGuides(locale)
+    if (rest === '') return { kind: 'success', text: renderConfigList(values, guides, locale) }
 
     const parts = rest.split(/\s+/)
     const key = parts[0] ?? ''
-    const guide = guideOf(key)
+    const guide = guideOf(key, locale)
     if (guide === undefined) {
-      const known = SETTING_GUIDES.map((item) => item.key).join('、')
-      return { kind: 'error', text: `没有 "${key}" 这一项。可配置项：${known}\n\n查看全部说明：/safe-delete config` }
+      const known = guides.map((item) => item.key).join(settingGuideLocale(locale) === 'en' ? ', ' : '、')
+      return {
+        kind: 'error',
+        text: settingGuideLocale(locale) === 'en'
+          ? `Unknown setting "${key}". Available settings: ${known}\n\nSee all details: /safe-delete config`
+          : `没有 "${key}" 这一项。可配置项：${known}\n\n查看全部说明：/safe-delete config`,
+      }
     }
 
     // 只给了 key：显示这一项的详情。
     if (parts.length < 2) {
-      return { kind: 'success', text: renderConfigDetail(guide, values) }
+      return { kind: 'success', text: renderConfigDetail(guide, values, locale) }
     }
 
     const valueText = parts.slice(1).join(' ')
-    const parsed = parseSetting(guide, valueText)
+    const parsed = parseSetting(guide, valueText, locale)
     if (!parsed.ok) return { kind: 'error', text: parsed.error }
 
     const written = await deps.writeConfig(guide.key, parsed.value)
     if (!written.ok) {
-      return { kind: 'error', text: `保存失败：${written.error ?? '未知原因'}（配置未改动）` }
+      return {
+        kind: 'error',
+        text: settingGuideLocale(locale) === 'en'
+          ? `Save failed: ${written.error ?? 'unknown reason'} (configuration unchanged)`
+          : `保存失败：${written.error ?? '未知原因'}（配置未改动）`,
+      }
     }
+    const english = settingGuideLocale(locale) === 'en'
     return {
       kind: 'success',
       text:
-        `已把 ${guide.key} 设为 ${formatSetting(guide, parsed.value)}。\n` +
-        `重启 DSH 后生效。\n\n` +
-        `作用：${guide.summary}`,
+        (english
+          ? `Set ${guide.key} to ${formatSetting(guide, parsed.value, locale)}.\nRestart DSH for changes to take effect.\n\nPurpose: ${guide.summary}`
+          : `已把 ${guide.key} 设为 ${formatSetting(guide, parsed.value, locale)}。\n重启 DSH 后生效。\n\n作用：${guide.summary}`),
     }
   }
 
@@ -407,6 +460,6 @@ export async function runCommand(rawInput: string, deps: CommandDeps): Promise<C
       text: `要删除什么？用法：/safe-delete <路径>\n例如：/safe-delete C:\\Work\\proj\\build`,
     }
   }
-  const result = await deps.delete(pathText, { preview })
+  const result = await deps.delete(stripOuterPathQuotes(pathText), { preview }, context)
   return { kind: result.ok ? 'success' : 'error', text: result.text }
 }

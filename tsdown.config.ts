@@ -35,14 +35,15 @@ const hostConfig: UserConfig = {
      * 判据：`bin/dsh-safe-delete.mjs` 用动态 import 按需加载它们（CLI 不该把整个
      * 插件入口连同 cordis 接线一起拉进来），或 `package.json#exports` 对外导出。
      *
-     * 曾经还多出四个入口（config / commands / settings-guide / recycle）。它们既不在
-     * exports 里、CLI 也不加载，代码已经打包进 index.js，独立产物纯属冗余 —— 删掉
-     * 可让 lib/ 少 4 个文件，也少一份"这个模块是公开 API"的误导。
+     * 曾经还多出三个入口（config / commands / settings-guide）。它们既不在
+     * exports 里、CLI 也不加载，代码已经打包进 index.js，独立产物纯属冗余。
+     * `recycle` 保留为稳定入口：CLI 从中加载生产永久删除风险检测器。
      */
     store: 'src/store.ts',
     prune: 'src/prune.ts',
     tools: 'src/tools.ts',
     audit: 'src/audit.ts',
+    recycle: 'src/recycle.ts',
     'delete-core': 'src/delete-core.ts',
     /*
      * `cleanup-worker` **必须是独立入口**。

@@ -52,7 +52,7 @@ function setup(options: {
   const ctx = makeFakeCtx({ approvalPolicy: options.policy })
   apply(ctx as never, {
     homeDir: 'C:/integration-home',
-    stateDir: 'C:/integration-home/state',
+    stateDir: process.platform === 'win32' ? 'C:/integration-home/state' : '/tmp/dsd-integration-state',
     autoPrune: false,
     deleteDestination: options.destination,
   })

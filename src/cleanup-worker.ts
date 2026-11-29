@@ -24,12 +24,12 @@
  * | `ownerToken` | 锁的所有权凭据。**手工调试时忘了传，worker 就释放不掉锁** |
  * | `mode` | `expired` 或 `all`；缺省 `expired` |
  *
- * 手工跑一次排查时至少要给全 5 个，否则锁会留在原地（等 10 分钟过期才可接管）。
+ * 手工跑一次排查时至少要给全 5 个，否则锁会留在原地，需要人工删除后才能恢复。
  *
  * ## 状态写在哪
  *
  * 进度写在 `<stateDir>/cleanup-job.json`，主进程只读。锁 `<stateDir>/cleanup.lock`
- * 由本进程在结束时释放；崩溃时残留的锁会被下次调度按「过期 + pid 已死」接管。
+ * 由本进程在结束时释放；崩溃残留的锁不会自动接管，必须人工确认后删除。
  *
  * @module dsh-safe-delete/cleanup-worker
  */
@@ -123,6 +123,8 @@ async function main(): Promise<number> {
 
   const prev = readCleanupJob(stateDir)
   const requestedAt = prev?.requestedAt ?? Date.now()
+  // 只采样一次；running 与所有终态必须保留同一个真实开始时间。
+  const startedAt = prev?.startedAt ?? Date.now()
 
   /*
    * ## worker 自己写 `running`（2026-11-02 定版验收 RV-07）
@@ -137,7 +139,7 @@ async function main(): Promise<number> {
     requestId: id,
     pid: process.pid,
     requestedAt,
-    startedAt: prev?.startedAt ?? Date.now(),
+    startedAt,
     finishedAt: null,
     outcome: 'running',
     recycled: 0,
@@ -147,23 +149,25 @@ async function main(): Promise<number> {
   try {
     const result = await pruneNowForWorker(stateDir, Number.isFinite(limit) ? limit : 500, undefined, undefined, mode)
 
-    writeCleanupJobState(stateDir, {
+    const completed = {
       requestId: id,
       pid: process.pid,
       requestedAt,
-      startedAt: prev?.startedAt ?? Date.now(),
+      startedAt,
       finishedAt: Date.now(),
-      outcome: 'completed',
+      outcome: 'completed' as const,
       recycled: result.recycled,
       skipped: result.skipped,
-    })
+      ...(result.blockedReason === undefined ? {} : { blockedReason: result.blockedReason }),
+    }
+    writeCleanupJobState(stateDir, completed)
     return 0
   } catch (error) {
     writeCleanupJobState(stateDir, {
       requestId: id,
       pid: process.pid,
       requestedAt,
-      startedAt: prev?.startedAt ?? Date.now(),
+      startedAt,
       finishedAt: Date.now(),
       outcome: 'failed',
       recycled: 0,

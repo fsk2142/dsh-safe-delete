@@ -44,6 +44,7 @@ function deps(overrides: Record<string, unknown> = {}) {
     confirmBytes: 0,
     crossVolumeCopy: false,
     destination: 'recycle-bin',
+    permanentDeleteRisk: { status: 'safe', risky: false },
     requestApproval: async () => 'allowed-once',
     ...overrides,
   }

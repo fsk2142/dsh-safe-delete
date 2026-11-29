@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import { measureDirectoryBytes } from '../src/cleanup-run'
@@ -5,13 +6,16 @@ import { measureDirectoryBytes } from '../src/cleanup-run'
 describe('cleanup byte measurement fails closed', () => {
   it('propagates an unreadable child instead of counting it as zero', () => {
     const root = '/batch'
-    const child = '/batch/child'
+    const child = join(root, 'child')
     const io = {
-      readdirSync: (dir: string) => dir === root ? ['child'] : ['hidden'],
+      readdirSync: (dir: string) => {
+        if (dir === root) return ['child']
+        throw new Error('EACCES: permission denied')
+      },
       lstatSync: (p: string) => ({
         isSymbolicLink: () => false,
-        isDirectory: () => p !== child + '/hidden',
-        size: p === child + '/hidden' ? 10 : 0,
+        isDirectory: () => p === child,
+        size: 0,
       }),
     }
 

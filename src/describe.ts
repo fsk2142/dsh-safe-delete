@@ -9,7 +9,7 @@
  *   - 顶层条目排序：输出稳定，测试才能断言。
  */
 
-import { lstatSync, readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, type Stats } from 'node:fs'
 import path from 'node:path'
 
 import type { BoundedMeasure, TargetDescription } from './types'
@@ -174,27 +174,98 @@ export function measureTreeBounded(
   return { kind: 'exact', bytes: total }
 }
 
+/** `describeTarget` 的遍历选项；fs/clock 注入用于确定性测试与边界防护。 */
+export interface DescribeTargetOptions {
+  /** 是否统计目录内容；缺省 `true`。 */
+  stats?: boolean
+  /** 绝对墙钟截止时间（毫秒）；到期后停止枚举并标记 `statsIncomplete`。 */
+  deadline?: number
+  /** 时钟，测试可注入。 */
+  now?: () => number
+  /** `lstatSync` 替身。 */
+  lstatSync?: (target: string) => Stats
+  /** `readdirSync` 替身。 */
+  readdirSync?: (dir: string) => string[]
+}
+
+interface WalkAcc {
+  bytes: number
+  fileCount: number
+  incomplete: boolean
+}
+
 /**
  * 递归累加目录的大小与文件数。
+ *
+ * 根目录条目由调用方预先读取并传入，避免统计后再为 topEntries 读第二次。
+ * 硬链接仍按目录条目计入 fileCount，但字节只按首个 `dev:ino` 计一次。
  */
-function walk(dir: string, acc: { bytes: number; fileCount: number; incomplete: boolean }): void {
-  const pending = [dir]
+function walk(
+  dir: string,
+  acc: WalkAcc,
+  options: DescribeTargetOptions,
+  rootNames: string[],
+): void {
+  const pending: Array<{ dir: string; names?: string[] }> = [{ dir, names: rootNames }]
+  const lstat = options.lstatSync ?? lstatSync
+  const readdir = options.readdirSync ?? readdirSync
+  const clock = options.now ?? Date.now
+  const expired = (): boolean => options.deadline !== undefined && clock() >= options.deadline
+  const seenFiles = new Set<string>()
   let visited = 0
+
   while (pending.length > 0) {
-    if (visited >= MAX_WALK_ENTRIES) { acc.incomplete = true; return }
-    const current = pending.pop()!
-    let names: string[]
-    try { names = readdirSync(current) } catch { acc.incomplete = true; continue }
+    if (visited >= MAX_WALK_ENTRIES || expired()) {
+      acc.incomplete = true
+      return
+    }
+    const current = pending.pop() as { dir: string; names?: string[] }
+    let names = current.names
+    if (names === undefined) {
+      try {
+        names = readdir(current.dir)
+      } catch {
+        acc.incomplete = true
+        continue
+      }
+      if (expired()) {
+        acc.incomplete = true
+        return
+      }
+    }
     for (const name of names) {
-      if (visited >= MAX_WALK_ENTRIES) { acc.incomplete = true; return }
+      if (visited >= MAX_WALK_ENTRIES || expired()) {
+        acc.incomplete = true
+        return
+      }
       visited += 1
-      const full = path.join(current, name)
-      let st
-      try { st = lstatSync(full) } catch { acc.incomplete = true; continue }
-      if (st.isSymbolicLink()) { acc.fileCount += 1; continue }
-      if (st.isDirectory()) { pending.push(full); continue }
-      acc.bytes += st.size
+      const full = path.join(current.dir, name)
+      let st: Stats
+      try {
+        st = lstat(full)
+      } catch {
+        acc.incomplete = true
+        continue
+      }
+      if (st.isSymbolicLink()) {
+        acc.fileCount += 1
+        continue
+      }
+      if (st.isDirectory()) {
+        pending.push({ dir: full })
+        continue
+      }
       acc.fileCount += 1
+      // inode 为 0 表示文件系统没有提供可用身份；非硬链接也不去重。
+      // Windows 上普通文件可能共享 inode，只有 nlink > 1 才可按 dev:ino 合并。
+      if (st.ino === 0 || st.nlink < 2) {
+        acc.bytes += st.size
+        continue
+      }
+      const identity = `${st.dev}:${st.ino}`
+      if (seenFiles.has(identity)) continue
+      seenFiles.add(identity)
+      acc.bytes += st.size
     }
   }
 }
@@ -216,23 +287,45 @@ function walk(dir: string, acc: { bytes: number; fileCount: number; incomplete: 
  * @returns 顶层直接子项字节数之和（子目录按自身条目大小计，不展开）。
  */
 export function shallowBytes(dir: string): number {
-  let total = 0
   let entries: string[]
   try {
     entries = readdirSync(dir)
   } catch {
     return 0
   }
+  return shallowBytesFromEntries(dir, entries, lstatSync, () => false).bytes
+}
+
+/** 使用已读取的顶层条目计算下界，避免根目录被重复 readdir。 */
+function shallowBytesFromEntries(
+  dir: string,
+  entries: string[],
+  lstat: (target: string) => Stats,
+  expired: () => boolean,
+): { bytes: number; incomplete: boolean } {
+  let total = 0
+  let incomplete = false
+  const seenFiles = new Set<string>()
   for (const name of entries) {
+    if (expired()) {
+      incomplete = true
+      break
+    }
     try {
-      const st = lstatSync(path.join(dir, name))
+      const st = lstat(path.join(dir, name))
       // 目录本身的大小没有意义，只用文件大小；子目录展开会让成本退回 O(文件数)。
-      if (st.isFile()) total += st.size
+      if (!st.isFile()) continue
+      if (st.ino !== 0 && st.nlink > 1) {
+        const identity = `${st.dev}:${st.ino}`
+        if (seenFiles.has(identity)) continue
+        seenFiles.add(identity)
+      }
+      total += st.size
     } catch {
       /* 读不到就跳过：一个不可读条目不该让整个判定失败 */
     }
   }
-  return total
+  return { bytes: total, incomplete }
 }
 
 /**
@@ -253,12 +346,16 @@ export function shallowBytes(dir: string): number {
  */
 export function describeTarget(
   absPath: string,
-  options: { stats?: boolean } = {},
+  options: DescribeTargetOptions = {},
 ): TargetDescription {
   const stats = options.stats !== false
-  let st
+  const lstat = options.lstatSync ?? lstatSync
+  const readdir = options.readdirSync ?? readdirSync
+  const clock = options.now ?? Date.now
+  const expired = (): boolean => options.deadline !== undefined && clock() >= options.deadline
+  let st: Stats
   try {
-    st = lstatSync(absPath)
+    st = lstat(absPath)
   } catch {
     return { exists: false, isDirectory: false, bytes: 0, fileCount: 0, topEntries: [], truncated: false }
   }
@@ -274,31 +371,40 @@ export function describeTarget(
     }
   }
 
-  const acc = { bytes: 0, fileCount: 0, incomplete: false }
-  if (stats) {
-    walk(absPath, acc)
+  const acc: WalkAcc = { bytes: 0, fileCount: 0, incomplete: false }
+  let names: string[] | undefined
+  if (expired()) {
+    acc.incomplete = true
   } else {
+    try {
+      // 只读一次；递归统计与 topEntries 共用这份根目录列表。
+      names = readdir(absPath)
+      if (expired()) acc.incomplete = true
+    } catch {
+      acc.incomplete = true
+    }
+  }
+
+  if (stats) {
+    if (names !== undefined && !expired()) walk(absPath, acc, options, names)
+  } else if (names !== undefined && !expired()) {
     /*
      * 不递归，但至少量顶层（R24-9）：否则目录 `bytes` 恒为 0，
      * 配额判定对它永远失效。
      */
-    acc.bytes = shallowBytes(absPath)
+    const shallow = shallowBytesFromEntries(absPath, names, lstat, expired)
+    acc.bytes = shallow.bytes
+    if (shallow.incomplete) acc.incomplete = true
   }
 
-  let names: string[] = []
-  try {
-    names = readdirSync(absPath).sort()
-  } catch {
-    names = []
-  }
-
+  const sorted = names === undefined ? [] : [...names].sort()
   return {
     exists: true,
     isDirectory: true,
     bytes: acc.bytes,
     fileCount: acc.fileCount,
-    topEntries: names.slice(0, MAX_TOP_ENTRIES),
-    truncated: names.length > MAX_TOP_ENTRIES,
+    topEntries: sorted.slice(0, MAX_TOP_ENTRIES),
+    truncated: sorted.length > MAX_TOP_ENTRIES,
     ...(stats ? {} : { statsOmitted: true }),
     ...(acc.incomplete ? { statsIncomplete: true } : {}),
   }

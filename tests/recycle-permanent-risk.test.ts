@@ -27,7 +27,7 @@ describe('detectPermanentDeleteRisk', () => {
      * 想表达"确认没有这条策略"必须写 `{ kind: 'missing' }` —— 这样
      * "读不到"就没有任何办法被悄悄写成"不存在"。
      */
-    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: () => ({ kind: 'missing' }) })
+    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: () => ({ kind: 'missing' }), listVolumeKeys: () => ['HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{vol}'] })
     expect(r.risky).toBe(false)
     expect(r.status).toBe('safe')
   })

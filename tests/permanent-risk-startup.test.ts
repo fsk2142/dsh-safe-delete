@@ -22,7 +22,7 @@ describe('apply does not probe recycle policy for safe-zone deployments', () => 
     const safeZone = makeFakeCtx({ approvalPolicy: 'ask' })
     apply(safeZone as never, {
       homeDir: 'C:/integration-home',
-      stateDir: 'C:/integration-home/state',
+      stateDir: process.platform === 'win32' ? 'C:/integration-home/state' : '/tmp/dsd-integration-state',
       autoPrune: false,
       deleteDestination: 'safe-zone',
     })
@@ -31,7 +31,7 @@ describe('apply does not probe recycle policy for safe-zone deployments', () => 
     const recycleBin = makeFakeCtx({ approvalPolicy: 'ask' })
     apply(recycleBin as never, {
       homeDir: 'C:/integration-home',
-      stateDir: 'C:/integration-home/state',
+      stateDir: process.platform === 'win32' ? 'C:/integration-home/state' : '/tmp/dsd-integration-state',
       autoPrune: false,
       deleteDestination: 'recycle-bin',
     })

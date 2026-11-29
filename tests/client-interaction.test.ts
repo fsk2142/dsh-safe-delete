@@ -133,22 +133,19 @@ describe('SafeZoneSettings interaction', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     // 刻意用**非默认值**：如果 describe 没读到配置，界面会回落到默认值
     // (5000 / 2 GB)，与这里的 77 / 30 GB 明显不同。
     const { remote } = fakeRemote({ retentionDays: 3, confirmFileCount: 77, confirmBytes: 30 * GB })
-    mod.__setRemoteForTest(remote)
+
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
 
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300))
@@ -190,19 +187,16 @@ describe('SafeZoneSettings interaction', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     const { remote, calls } = fakeRemote({ retentionDays: 1, confirmFileCount: 5000, confirmBytes: 2 * GB })
-    mod.__setRemoteForTest(remote)
+
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300))
@@ -252,19 +246,16 @@ describe('SafeZoneSettings interaction', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     const { remote, calls } = fakeRemote({ retentionDays: 1, confirmFileCount: 5000, confirmBytes: 2 * GB })
-    mod.__setRemoteForTest(remote)
+
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300))
@@ -301,19 +292,16 @@ describe('SafeZoneSettings interaction', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     const { remote, calls } = fakeRemote({ confirmFileCount: 5000, confirmBytes: 2 * GB })
-    mod.__setRemoteForTest(remote)
+
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300))

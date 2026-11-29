@@ -105,6 +105,7 @@ export function makeFakeCtx(options: FakeCtxOptions = {}): FakeCtx {
       // 与真实 cordis 一致：已挂载的服务既能用 `ctx.x` 访问，也能用 `ctx.get('x')` 取。
       if (id === 'tools') return (ctx as unknown as { tools?: unknown }).tools
       if (id === 'commands') return commandRegistry
+      if (id === 'settings') return (ctx as unknown as { settings?: unknown }).settings
       if (id === 'slots') return (ctx as unknown as { slots?: unknown }).slots
       if (id === 'systemPrompt') return (ctx as unknown as { systemPrompt?: unknown }).systemPrompt
       if (id === 'logger') return ctx.logger

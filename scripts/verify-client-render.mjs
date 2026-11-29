@@ -18,6 +18,11 @@ function element(type, props, ...children) {
 }
 
 const fakeReact = {
+  Component: class Component {
+    constructor(props) {
+      this.props = props
+    }
+  },
   createElement: (type, props, ...children) => element(type, props, ...children),
   Fragment: 'Fragment',
   useState: (initial) => [initial, () => {}],
@@ -121,7 +126,10 @@ function collect(node, depth, seen) {
       nextSeen.add(type)
       let rendered
       try {
-        rendered = type(node.props ?? {})
+        rendered =
+          type.prototype && typeof type.prototype.render === 'function'
+            ? new type(node.props ?? {}).render()
+            : type(node.props ?? {})
       } catch {
         return ''
       }

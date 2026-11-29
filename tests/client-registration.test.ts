@@ -129,15 +129,14 @@ describe('client apply', () => {
       const React = await import('react')
       const { createRoot } = await import('react-dom/client')
       const { act } = await import('react')
-      const { SafeZoneSettings, __setConfigFormForTest } = await import('../src/client/index') as unknown as {
-        SafeZoneSettings: unknown
-        __setConfigFormForTest: (value: unknown) => void
-      }
+      const { SafeZoneSettings } = await import('../src/client/index')
       const container = document.createElement('div')
       document.body.append(container)
       const root = createRoot(container)
       try {
-        await act(async () => { root.render(React.createElement(SafeZoneSettings as never)) })
+        await act(async () => {
+          root.render(React.createElement(SafeZoneSettings as never, { dependencies: { form: form as never } }))
+        })
         snapshot = { ...snapshot, value: { ...snapshot.value, retentionDays: 7 } }
         await act(async () => {
           for (const listener of [...listeners]) listener()
@@ -145,7 +144,6 @@ describe('client apply', () => {
         expect(container.querySelector<HTMLInputElement>('#dsd-retentionDays')?.value).toBe('7')
       } finally {
         await act(async () => { root.unmount() })
-        __setConfigFormForTest(undefined)
       }
     } finally {
       service.get = original

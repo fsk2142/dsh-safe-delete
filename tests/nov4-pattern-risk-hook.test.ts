@@ -4,7 +4,7 @@ import { apply } from '../src/index'
 import { makeFakeCtx } from './support/fake-ctx'
 function setup(destination:'safe-zone'|'recycle-bin',policy:'ask'|'never'){
  const ctx=makeFakeCtx({approvalPolicy:policy})
- apply(ctx as never,{homeDir:'C:/integration-home',stateDir:'C:/integration-home/state',autoPrune:false,deleteDestination:destination})
+ apply(ctx as never,{homeDir:'C:/integration-home',stateDir:process.platform==='win32'?'C:/integration-home/state':'/tmp/dsd-integration-state',autoPrune:false,deleteDestination:destination})
  return ctx
 }
 it('blocks unrecoverable pattern deletion when approval is never',async()=>{

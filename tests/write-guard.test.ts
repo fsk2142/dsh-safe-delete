@@ -11,13 +11,14 @@ import { makeFakeCtx } from './support/fake-ctx'
  * 或 `package.json` 写坏，DSH 下次根本起不来 —— 那时连插件都加载不了。
  */
 
-const profile = 'C:\\Users\\alice\\.dsh\\profiles\\desktop'
-const HOME = 'C:\\Users\\alice'
+const HOME = process.platform === 'win32' ? 'C:\\Users\\alice' : '/home/alice'
+const profile = path.join(HOME, '.dsh', 'profiles', 'desktop')
+const STATE_DIR = process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/state'
 
 /** 用固定的 home 装配插件，让路径分类可预测。 */
 function setup(extra: Record<string, unknown> = {}) {
   const ctx = makeFakeCtx({ home: HOME })
-  apply(ctx as never, { stateDir: 'C:\\tmp\\state', homeDir: HOME, ...extra })
+  apply(ctx as never, { stateDir: STATE_DIR, homeDir: HOME, ...extra })
   return ctx
 }
 
@@ -47,7 +48,7 @@ describe('protected-path write guard', () => {
     const ctx = setup()
     const decision = await ctx.preExecute({
       name: 'write',
-      arguments: { file_path: path.join(profile, 'node_modules\\some-pkg\\index.js'), content: 'x' },
+      arguments: { file_path: path.join(profile, 'node_modules', 'some-pkg', 'index.js'), content: 'x' },
     })
     expect(decision.kind).toBe('deny')
   })
@@ -73,7 +74,7 @@ describe('protected-path write guard', () => {
     const ctx = setup()
     const decision = await ctx.preExecute({
       name: 'write',
-      arguments: { file_path: 'C:\\tmp\\state\\index.json', content: '[]' },
+      arguments: { file_path: path.join(STATE_DIR, 'index.json'), content: '[]' },
     })
     expect(decision.kind).toBe('deny')
   })
@@ -82,7 +83,7 @@ describe('protected-path write guard', () => {
     const ctx = setup()
     const decision = await ctx.preExecute({
       name: 'write',
-      arguments: { file_path: 'C:\\Work\\proj\\src\\index.ts', content: 'x' },
+      arguments: { file_path: process.platform === 'win32' ? 'C:\\Work\\proj\\src\\index.ts' : '/work/proj/src/index.ts', content: 'x' },
     })
     expect(decision.kind).toBe('allow')
   })
@@ -91,7 +92,7 @@ describe('protected-path write guard', () => {
     const ctx = setup()
     const decision = await ctx.preExecute({
       name: 'write',
-      arguments: { file_path: 'C:\\Users\\alice\\Documents\\notes.md', content: 'x' },
+      arguments: { file_path: path.join(HOME, 'Documents', 'notes.md'), content: 'x' },
     })
     expect(decision.kind).toBe('allow')
   })

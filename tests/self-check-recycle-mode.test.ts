@@ -92,6 +92,7 @@ describe('confirm thresholds in recycle mode', () => {
     let asked = false
     const tool = safeDelete({
       confirmBytes: 1,
+      permanentDeleteRisk: { status: 'safe', risky: false },
       requestApproval: async () => {
         asked = true
         return 'allowed-once'

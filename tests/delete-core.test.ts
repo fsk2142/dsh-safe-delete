@@ -55,7 +55,8 @@ function makeCtx(over: Partial<DeleteContext> = {}): DeleteContext {
 
 describe('deletePath refuses what must never be deleted', () => {
   it('refuses a filesystem root', async () => {
-    for (const root of ['C:\\', 'C:/', '/']) {
+    const roots = process.platform === 'win32' ? ['C:\\', 'C:/', '/'] : ['/']
+    for (const root of roots) {
       const result = await deletePath({ path: root }, makeCtx())
       expect(result.ok, root).toBe(false)
       if (!result.ok) expect(result.error).toMatch(/filesystem root/)
@@ -157,6 +158,31 @@ describe('deletePath moves into the safe zone', () => {
 })
 
 describe('deletePath recycle-bin reconciliation', () => {
+  it('treats a missing permanent-delete risk provider as unknown and refuses without approval', async () => {
+    let asked = 0
+    let recycled = 0
+    const ctx = makeCtx({
+      destination: 'recycle-bin',
+      requestApproval: async () => {
+        asked += 1
+        return 'rejected'
+      },
+      recycler: async () => {
+        recycled += 1
+        return { ok: true, recycled: 1 }
+      },
+    })
+    const file = join(ctx.env.workdir, 'unknown-policy.txt')
+    writeFileSync(file, 'keep me')
+
+    const result = await deletePath({ path: file }, ctx)
+
+    expect(result.ok).toBe(false)
+    expect(asked, 'missing policy must fail closed through approval').toBe(1)
+    expect(recycled, 'an unapproved unknown risk must not reach the recycler').toBe(0)
+    expect(existsSync(file)).toBe(true)
+  })
+
   it('trusts a per-path success even when the batch-level result is failure', async () => {
     const ctx = makeCtx({
       destination: 'recycle-bin',

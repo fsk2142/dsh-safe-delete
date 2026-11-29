@@ -19,11 +19,11 @@ async function mount() {
   let release!: () => void
   const gate = new Promise<void>((resolve) => { release = resolve })
   const calls: string[][] = []
-  mod.__setRemoteForTest({
+  const remote = {
     describe: async () => ({ ok: true, value: { namespaces: [
       { ns: 'dsh-safe-delete', revision, value: { ...state } },
     ] } }),
-    mutate: async (_ns, ops, expected) => {
+    mutate: async (_ns: string, ops: Array<{ path: readonly string[]; value: unknown }>, expected?: number) => {
       calls.push(ops.map((op) => op.path[0]!))
       if (calls.length === 1) await gate
       if (expected !== revision) return { ok: false, error: {
@@ -32,9 +32,11 @@ async function mount() {
       for (const op of ops) state[op.path[0]!] = op.value
       return { ok: true, value: { revision: ++revision } }
     },
-  })
+  }
   const root = createRoot(document.getElementById('root')!)
-  await React.act(async () => { root.render(React.createElement(mod.SafeZoneSettings)) })
+  await React.act(async () => {
+    root.render(React.createElement(mod.SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
+  })
   const button = (label: string) => {
     const el = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === label)
     expect(el, `button ${label}`).toBeTruthy()
@@ -57,7 +59,6 @@ async function mount() {
     cleanup: async () => {
       release()
       await React.act(async () => { root.unmount() })
-      mod.__setRemoteForTest(undefined)
       dom.window.close()
       for (const key of ['window', 'document', 'HTMLElement', 'Node', 'Event', 'MouseEvent']) {
         delete (globalThis as Record<string, unknown>)[key]

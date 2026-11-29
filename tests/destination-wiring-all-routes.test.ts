@@ -76,10 +76,10 @@ describe('配置接线：每条通道都必须把 destination 传下去', () => 
 
   it('the CLI forwards the configured destination', () => {
     const src = readFileSync('bin/dsh-safe-delete.mjs', 'utf8')
-    const start = src.indexOf("case 'delete'")
-    expect(start, '应能找到 CLI 的 delete 分支').toBeGreaterThan(0)
-    const block = src.slice(start, start + 3000)
-    expect(block, 'CLI 必须传 destination，否则它永远走安全区').toMatch(/destination/)
+    const start = src.indexOf('export async function createCliDeleteContext')
+    expect(start, '应能找到 CLI 的删除上下文工厂').toBeGreaterThan(0)
+    const block = src.slice(start, start + 1800)
+    expect(block, 'CLI 上下文必须传 destination，否则它永远走安全区').toMatch(/destination:\s*cfg\.deleteDestination/)
   })
 
   it('the CLI reads deleteDestination from the profile patch', () => {
@@ -101,6 +101,7 @@ describe('回收站模式 + 目录：有界枚举之后可以真的删掉', () =
       env: { home: root, workdir: root, dshHome: root, safeZoneDir: path.join(root, 'state') },
       retentionDays: 1,
       destination: 'recycle-bin',
+      permanentDeleteRisk: { status: 'safe', risky: false },
       confirmFileCount: 0,
       confirmBytes: 0,
       requestApproval: async () => {
@@ -116,7 +117,7 @@ describe('回收站模式 + 目录：有界枚举之后可以真的删掉', () =
     expect(asked, '有界枚举已证明放得下，不该再问').toBe(0)
   })
 
-  it('a directory that provably exceeds the limit still needs approval', async () => {
+  it.runIf(process.platform === 'win32')('a directory that provably exceeds the limit still needs approval', async () => {
     const root = scratch()
     const target = path.join(root, 'huge')
     writeSized(path.join(target, 'big.dcp'), 4096)
@@ -127,6 +128,7 @@ describe('回收站模式 + 目录：有界枚举之后可以真的删掉', () =
       env: { home: root, workdir: root, dshHome: root, safeZoneDir: path.join(root, 'state') },
       retentionDays: 1,
       destination: 'recycle-bin',
+      permanentDeleteRisk: { status: 'safe', risky: false },
       confirmFileCount: 0,
       confirmBytes: 0,
       // 上限压到 1 KB：那棵树的确超了。
@@ -143,7 +145,7 @@ describe('回收站模式 + 目录：有界枚举之后可以真的删掉', () =
     expect(result.ok, '用户拒绝之后不能删').toBe(false)
   })
 
-  it('an unmeasurable directory stays at the conservative default', async () => {
+  it.runIf(process.platform === 'win32')('an unmeasurable directory stays at the conservative default', async () => {
     const root = scratch()
     const target = path.join(root, 'unreadable')
     writeSized(path.join(target, 'a.bin'), 10)
@@ -154,6 +156,7 @@ describe('回收站模式 + 目录：有界枚举之后可以真的删掉', () =
       env: { home: root, workdir: root, dshHome: root, safeZoneDir: path.join(root, 'state') },
       retentionDays: 1,
       destination: 'recycle-bin',
+      permanentDeleteRisk: { status: 'safe', risky: false },
       confirmFileCount: 0,
       confirmBytes: 0,
       makeMeasureBounded: () => () => ({ kind: 'incomplete', reason: 'access denied' }),

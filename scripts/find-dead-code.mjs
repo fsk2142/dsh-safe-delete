@@ -16,13 +16,13 @@ if (!root) {
   process.exit(2);
 }
 
-/** 递归收集 .ts 文件（跳过 node_modules / lib）。 */
+/** 递归收集 .ts / .tsx 文件（跳过 node_modules / lib 与声明文件）。 */
 async function collect(dir, out = []) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     if (entry.name === "node_modules" || entry.name === "lib" || entry.name.startsWith(".")) continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) await collect(path, out);
-    else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) out.push(path);
+    else if (/\.tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) out.push(path);
   }
   return out;
 }
@@ -85,8 +85,8 @@ function usagesOf(name, definitionFile) {
 
 const deadExports = [];
 for (const { name, file } of exports) {
-  // 入口文件（index.ts）的导出是**对外 API**，不算死代码。
-  if (/(^|\/)index\.ts$/.test(file)) continue;
+  // 入口文件（index.ts / index.tsx）的导出是**对外 API**，不算死代码。
+  if (/(^|\/)index\.tsx?$/.test(file)) continue;
   const uses = usagesOf(name, file);
   if (uses === 0) deadExports.push({ name, file });
 }
@@ -96,11 +96,17 @@ const importedFiles = new Set();
 for (const [file, text] of sources) {
   // 引号三选一都要认：本仓库源码统一用单引号，只认双引号会让每个文件都被报成
   // 「无人导入」—— 那种误报会训练人直接忽略整份报告，比漏报更糟。
-  for (const match of text.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
+  for (const match of text.matchAll(/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?)['"]([^'"]+)['"]/g)) {
     const spec = match[1];
     if (!spec.startsWith(".")) continue;
-    const base = join(file.slice(0, file.lastIndexOf(sep)), spec);
-    for (const candidate of [`${base}.ts`, join(base, "index.ts")]) {
+    // TypeScript 源码常写 `./foo.js`，实际解析到 `foo.ts` / `foo.tsx`。
+    const base = join(file.slice(0, file.lastIndexOf(sep)), spec.replace(/\.(?:js|jsx|ts|tsx)$/, ""));
+    for (const candidate of [
+      `${base}.ts`,
+      `${base}.tsx`,
+      join(base, "index.ts"),
+      join(base, "index.tsx"),
+    ]) {
       if (sources.has(candidate)) importedFiles.add(candidate);
     }
   }
@@ -122,7 +128,7 @@ const RUNTIME_ENTRIES = new Set(['src/cleanup-worker.ts']);
 const orphanFiles = srcFiles.filter(
   (file) =>
     !importedFiles.has(file) &&
-    !/(^|\/)index\.ts$/.test(rel(file)) &&
+    !/(^|\/)index\.tsx?$/.test(rel(file)) &&
     !RUNTIME_ENTRIES.has(rel(file)),
 );
 
@@ -133,3 +139,6 @@ for (const item of deadExports.sort((a, b) => a.file.localeCompare(b.file))) {
 }
 console.log(`\n=== 无人导入的文件（${orphanFiles.length}） ===`);
 for (const file of orphanFiles.sort()) console.log(`  ${rel(file)}`);
+
+// 死代码报告必须能让 CI / release gate 失败，而不是只供人工阅读。
+process.exitCode = deadExports.length > 0 || orphanFiles.length > 0 ? 1 : 0;

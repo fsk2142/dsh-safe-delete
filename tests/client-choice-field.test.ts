@@ -1,47 +1,121 @@
-import { describe, expect, it } from 'vitest'
+import { JSDOM } from 'jsdom'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { __destinationFieldForTest, __fieldsForTest, __translateForTest } from '../src/client/index'
+import en from '../locale/en.json'
+import zh from '../locale/zh.json'
+
+type LocaleKey = Exclude<keyof typeof en, 'meta'>
+
+function translator(dictionary: Record<string, unknown>) {
+  return (key: LocaleKey): string => {
+    const value = dictionary[key]
+    return typeof value === 'string' ? value : key
+  }
+}
+
+function setupDom() {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    pretendToBeVisual: true,
+  })
+  const globals = globalThis as Record<string, unknown>
+  Object.assign(globals, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    MouseEvent: dom.window.MouseEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  return {
+    cleanup: () => {
+      dom.window.close()
+      for (const key of ['window', 'document', 'HTMLElement', 'Node', 'Event', 'MouseEvent', 'IS_REACT_ACT_ENVIRONMENT']) {
+        delete globals[key]
+      }
+    },
+  }
+}
+
+async function renderSettings(t: ReturnType<typeof translator>) {
+  const React = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { act } = await import('react')
+  const { SafeZoneSettings } = await import('../src/client/index')
+  const snapshot = {
+    status: 'ready' as const,
+    value: { retentionDays: 1, confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 },
+    revision: 1,
+    writable: true,
+  }
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe: () => () => {},
+    mutate: async () => true,
+  }
+  const container = document.getElementById('root')!
+  const root = createRoot(container)
+  await act(async () => {
+    root.render(React.createElement(SafeZoneSettings as never, {
+      t,
+      dependencies: { form: form as never },
+    }))
+  })
+  return {
+    container,
+    unmount: async () => { await act(async () => { root.unmount() }) },
+  }
+}
 
 describe('settings form fields', () => {
-  it('offers the delete destination as two buttons, not a dropdown', () => {
-    const field = __destinationFieldForTest()
+  let environment: ReturnType<typeof setupDom> | undefined
 
-    expect(field).toBeDefined()
-    expect(field?.kind).toBe('choice')
-    expect(field?.options?.map((o) => o.value)).toEqual(['safe-zone', 'recycle-bin'])
-    expect(field?.options?.map((o) => __translateForTest('zh', o.label)))
-      .toEqual(['放入安全区', '直接进回收站'])
-    expect(field?.options?.map((o) => __translateForTest('en', o.label)))
-      .toEqual(['Move to safe zone', 'Send directly to Recycle Bin'])
+  beforeEach(() => { environment = setupDom() })
+  afterEach(() => { environment?.cleanup(); environment = undefined })
+
+  it('offers the delete destination as two buttons, not a dropdown', async () => {
+    const chinese = await renderSettings(translator(zh))
+    try {
+      const labels = [...chinese.container.querySelectorAll('button')]
+        .map((button) => (button.textContent ?? '').trim())
+        .filter((label) => label === '放入安全区' || label === '直接进回收站')
+      expect(labels).toEqual(['放入安全区', '直接进回收站'])
+      expect(chinese.container.querySelectorAll('select')).toHaveLength(1)
+    } finally {
+      await chinese.unmount()
+    }
+
+    const english = await renderSettings(translator(en))
+    try {
+      expect(english.container.textContent).toContain('Move to safe zone')
+      expect(english.container.textContent).toContain('Send directly to Recycle Bin')
+    } finally {
+      await english.unmount()
+    }
   })
 
-  it('keeps the safety-relevant trade-off in the hint', () => {
-    const field = __destinationFieldForTest()
-
-    /*
-     * 两种模式的**操作后果**必须写在用户看得到的地方。
-     *
-     * ## 2026-11-06 收紧了断言，但没有放松要求
-     *
-     * 原来这里断言 hint 里出现「统计」—— 那是实现手段，不是用户要做的决定。
-     * 用户明确要求设置页"主要保留操作说明"，所以那句设计取舍（怎么统计、
-     * 卡片显不显示总大小）挪去了 README。
-     *
-     * 但有一条**不能**跟着删：选「直接进回收站」就失去了「删太多先问一次」
-     * 这层额外确认。那是用户在做这个选择时必须要知道的后果，属于操作说明，
-     * 不属于设计文档。所以断言改成守住这一点。
-     */
-    if (field === undefined) throw new Error('missing destination field')
-    const hint = __translateForTest('zh', field.hint)
-    expect(hint, '必须说明取回要去哪儿').toMatch(/回收站/)
-    expect(hint, '必须说明还能不能取回').toMatch(/取回/)
-    expect(hint, '必须说明会失去额外确认').toMatch(/确认/)
+  it('keeps the safety-relevant trade-off in the hint', async () => {
+    const view = await renderSettings(translator(zh))
+    try {
+      const hint = zh.destinationHint
+      expect(hint, '必须说明取回要去哪儿').toMatch(/回收站/)
+      expect(hint, '必须说明还能不能取回').toMatch(/取回/)
+      expect(hint, '必须说明会失去额外确认').toMatch(/确认/)
+      expect(view.container.textContent).toContain(hint)
+    } finally {
+      await view.unmount()
+    }
   })
 
-  it('keeps the numeric fields working', () => {
-    const keys = __fieldsForTest().map((f) => f.key)
-    expect(keys).toContain('retentionDays')
-    expect(keys).toContain('confirmFileCount')
-    expect(keys).toContain('confirmBytes')
+  it('keeps the numeric fields working', async () => {
+    const view = await renderSettings(translator(zh))
+    try {
+      expect(view.container.querySelector('#dsd-retentionDays')).not.toBeNull()
+      expect(view.container.querySelector('#dsd-confirmFileCount')).not.toBeNull()
+      expect(view.container.querySelector('#dsd-confirmBytes')).not.toBeNull()
+      expect(view.container.querySelectorAll('select')).toHaveLength(1)
+    } finally {
+      await view.unmount()
+    }
   })
 })

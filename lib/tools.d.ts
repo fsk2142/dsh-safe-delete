@@ -1,6 +1,6 @@
 import { r as DeleteExecutionSnapshot, t as BoundedMeasure } from "./chunks/types.js";
-import { i as moveToSystemRecycleBin, n as RecycleManyOutcome, r as Recycler, t as PermanentDeleteRisk } from "./chunks/recycle.js";
-import { j as ClassifyEnv, r as DeleteDestination } from "./chunks/delete-core.js";
+import { i as RecycleManyOutcome, o as Recycler, t as PermanentDeleteRisk, x as moveToSystemRecycleBin } from "./chunks/recycle.js";
+import { M as ClassifyEnv, r as DeleteDestination } from "./chunks/delete-core.js";
 import { destroyEntry, isEmptySafeZone, listSafeZone, moveToSafeZone, restoreFromSafeZone } from "./store.js";
 //#region src/tools.d.ts
 /** 审批结果词汇（与 DSH `ApprovalOutcome` 一致）。 */
@@ -49,28 +49,28 @@ export interface ToolDeps {
   env: ClassifyEnv;
   /** 请求用户授权；无审批通道时返回 `'unavailable'`。 */
   requestApproval: (reason: string) => Promise<ApprovalOutcome>;
-  retentionDays: number;
+  retentionDays: number | (() => number);
   /**
    * 是否按保留期自动清理（默认 true）。
    *
    * 关掉后安全区只增不减，需要手动清理。
    */
-  autoPrune?: boolean;
+  autoPrune?: boolean | (() => boolean);
   /**
    * 单次删除的条目数阈值：超过就额外要一次人工确认。
    *
    * `0` 表示不启用。与路径分级相互独立 —— 两者任一命中都要确认。
    */
-  confirmFileCount?: number;
+  confirmFileCount?: number | (() => number);
   /** 单次删除的字节数阈值：超过就额外要一次人工确认。`0` 表示不启用。 */
-  confirmBytes?: number;
+  confirmBytes?: number | (() => number);
   /**
    * 跨卷时是否允许「复制 + 删源」。
    *
    * 从配置透传到删除核心 —— 不透传的话这个开关只在 schema 与 README 里存在，
    * 用户打开它毫无效果。
    */
-  crossVolumeCopy?: boolean;
+  crossVolumeCopy?: boolean | (() => boolean);
   /**
    * 可替换的「移入回收站」实现（仅测试用）。
    *
@@ -83,13 +83,13 @@ export interface ToolDeps {
    *
    * 缺省 `safe-zone`：旧调用方与旧配置都不受影响。
    */
-  destination?: DeleteDestination;
+  destination?: DeleteDestination | (() => DeleteDestination);
   /**
    * 可替换的「批量移入回收站」实现（仅测试用）。
    *
    * 回收站模式下整批交给它一次，而不是每条一次进程。
    */
-  recyclerMany?: (absPaths: readonly string[]) => RecycleManyOutcome;
+  recyclerMany?: (absPaths: readonly string[]) => RecycleManyOutcome | Promise<RecycleManyOutcome>;
   /**
    * 预先算好的「删除会被永久执行」风险。
    *

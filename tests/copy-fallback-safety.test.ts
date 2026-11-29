@@ -288,7 +288,7 @@ describe('SD-04: a failed copy must not truncate a file at that path', () => {
      */
     expect(codeOnly, '失败后不许对自己 fd 做截断').not.toMatch(/ftruncateSync/)
     // 应当只关 fd 然后抛错。
-    expect(codeOnly, '应关闭 fd').toMatch(/closeSync\(fd\)/)
+    expect(codeOnly, '应关闭 fd（只忽略 EBADF）').toMatch(/closeFileDescriptor\(fd\)/)
     expect(codeOnly, '应把错误抛上去').toMatch(/throw writeError/)
   })
 })

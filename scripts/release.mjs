@@ -24,7 +24,9 @@
  * 提交信息从 `git log` 自动汇总（自上一个 tag 起），`--note` 是给 Release 的补充说明。
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { stageReleaseFiles } from "./release-stage.mjs";
 
@@ -88,6 +90,88 @@ function runPnpm(args) {
       }\n` +
         "The release was stopped before any remote change. Fix pnpm on PATH and retry.",
     );
+  }
+}
+
+/** 只推送当前 main 与本次新 tag，避免 `--tags` 泄露其它本地标签。 */
+export function releasePushArgs(tag) {
+  return ["git", "push", "origin", "main:main", `refs/tags/${tag}:refs/tags/${tag}`];
+}
+
+/** 发版写盘前检查分支、工作区与目标 tag。 */
+function assertReleasePreflight(targetTag) {
+  const branch = run(["git", "branch", "--show-current"]);
+  if (branch !== "main") {
+    throw new Error(`只能在 main 分支发版，当前分支为 ${branch || "(detached HEAD)"}。`);
+  }
+
+  const dirty = run(["git", "status", "--porcelain"]);
+  if (dirty !== "") {
+    throw new Error(`工作区不干净，请先提交或清理改动后再发版：\n${dirty}`);
+  }
+
+  let remoteTag
+  try {
+    remoteTag = run(["git", "ls-remote", "--tags", "origin", `refs/tags/${targetTag}`])
+  } catch (error) {
+    throw new Error(
+      `无法查询远端 tag ${targetTag}，已中止发版：${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    )
+  }
+  if (remoteTag !== "") {
+    throw new Error(`目标 tag ${targetTag} 已在远端 origin 存在，拒绝覆盖或重复发版。`)
+  }
+
+  try {
+    run(["git", "show-ref", "--verify", "--quiet", `refs/tags/${targetTag}`]);
+  } catch {
+    return;
+  }
+  throw new Error(`目标 tag ${targetTag} 已存在，拒绝覆盖或重复发版。`);
+}
+
+/** 在版本写入与 gate 重建之前保存需要事务回滚的两类产物。 */
+function snapshotReleaseOutputs() {
+  const backup = mkdtempSync(join(tmpdir(), "dsh-safe-delete-release-"));
+  cpSync("package.json", join(backup, "package.json"));
+  if (existsSync("lib")) cpSync("lib", join(backup, "lib"), { recursive: true });
+  return backup;
+}
+
+/** 恢复发版前的 package.json 与完整 lib 目录。 */
+function restoreReleaseOutputs(backup) {
+  writeFileSync("package.json", readFileSync(join(backup, "package.json")));
+  rmSync("lib", { recursive: true, force: true });
+  if (existsSync(join(backup, "lib"))) {
+    cpSync(join(backup, "lib"), "lib", { recursive: true });
+  }
+}
+
+/** 版本写入 + gate 是一个本地事务：任一失败都恢复原产物。 */
+function writeVersionAndGate() {
+  const backup = snapshotReleaseOutputs();
+  try {
+    run(["node", "scripts/next-version.mjs", "--write"]);
+    console.log("已写回 package.json");
+    runPnpm(["gate"]);
+  } catch (error) {
+    try {
+      restoreReleaseOutputs(backup);
+      console.error("gate / 版本写入失败，已回滚 package.json 与 lib/。");
+    } catch (rollbackError) {
+      throw new Error(
+        `发版失败且回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+      );
+    }
+    throw error;
+  } finally {
+    try {
+      rmSync(backup, { recursive: true, force: true });
+    } catch {
+      // 临时备份清理失败不能掩盖原始发版结果。
+    }
   }
 }
 
@@ -283,6 +367,8 @@ async function main() {
   console.log(`当前 ${next.current} → 下一个 ${next.next}（${next.level}）`);
   if (dryRun) return;
 
+  assertReleasePreflight(`v${next.next}`);
+
   /*
    * ## 上一个 tag 要带 `v` 前缀（2026-11-01 审查 SD-14 断点 3）
    *
@@ -300,14 +386,10 @@ async function main() {
     prevTag = "";
   }
 
-  // 2. 写版本号；下面的 gate 会负责重建产物。
-  run(["node", "scripts/next-version.mjs", "--write"]);
-  console.log("已写回 package.json");
-  // gate 会负责重建产物。
-  // 3. 全量验证：任何一步失败都不该发出去。
+  // 2–3. 写版本号并跑完整 gate；失败时恢复 package.json 与 lib/。
   // gate 已包含 build、typecheck、测试、隐私审计、文档一致、死代码、拦截链、
   // 设置契约、变异检查、对抗/误伤探针与客户端渲染，不能在这里退化成半套检查。
-  runPnpm(["gate"]);
+  writeVersionAndGate();
 
   /*
    * ## 所有本地检查必须在**任何远程写**之前完成（SD-14）
@@ -320,7 +402,7 @@ async function main() {
   stageReleaseFiles();
   run(["git", "commit", "-m", `chore(release): ${tag}`]);
   run(["git", "tag", tag]);
-  run(["git", "push", "origin", "main", "--tags"]);
+  run(releasePushArgs(tag));
   console.log(`已推送 ${tag}`);
 
   // 5. 建 Release（市场靠它显示更新说明）。
@@ -362,4 +444,7 @@ async function main() {
   }
 }
 
-await main();
+// 只在直接执行时发版；测试可以安全导入 releasePushArgs 等纯辅助函数。
+if (process.argv[1] !== undefined && process.argv[1].replaceAll("\\", "/").endsWith("release.mjs")) {
+  await main();
+}

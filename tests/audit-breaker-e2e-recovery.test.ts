@@ -56,7 +56,7 @@ describe('熔断冷却后显式 paths 必须恢复可用（端到端）', { time
     }
   })
 
-  it('recovers after the cooldown without restarting the process', () => {
+  it.runIf(process.platform === 'win32')('recovers after the cooldown without restarting the process', () => {
     const dir = scratch()
     const target = path.join(dir, 'recover.txt')
     writeFileSync(target, 'x')

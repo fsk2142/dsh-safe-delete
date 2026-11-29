@@ -26,7 +26,7 @@
  */
 
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -105,10 +105,27 @@ export type RecycleManyOutcome =
  */
 export type Recycler = (absPath: string) => RecycleOutcome
 
+/** 用 lstat 判断路径项本身是否存在；悬空链接也算存在。 */
+function entryExists(absPath: string): boolean {
+  try {
+    return lstatSync(absPath, { throwIfNoEntry: false }) !== undefined
+  } catch {
+    return false
+  }
+}
+
+/** PowerShell 单引号字面量转义；临时路径可能包含单引号。 */
+function quotePowerShellLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`
+}
+
 /**
- * 判断当前平台是否支持「移入回收站」。
+ * 判断当前平台是否支持**单条目**移入回收站。
  *
- * @returns 支持的平台返回 `true`。
+ * Windows/macOS/Linux 的单条目实现均可用；批量 `recycleManyToSystemBin`
+ * 目前只在 Windows 实现，调用方不能把这个结果当成批量能力。
+ *
+ * @returns 单条目回收受支持时返回 `true`。
  */
 export function canRecycle(): boolean {
   return process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
@@ -116,6 +133,9 @@ export function canRecycle(): boolean {
 
 /** 调用外部命令的统一超时（毫秒）。 */
 const COMMAND_TIMEOUT_MS = 20_000
+
+/** 注册表查询超时（毫秒）。策略读取不能无限期阻塞删除链路。 */
+const REG_COMMAND_TIMEOUT_MS = 5_000
 
 /**
  * 连续失败多少次后熔断。
@@ -281,7 +301,7 @@ export function moveToSystemRecycleBin(absPath: string): RecycleOutcome {
     }
   }
 
-  if (!existsSync(absPath)) {
+  if (!entryExists(absPath)) {
     // 路径本来就不在不算「失败」，不该触发熔断。
     return { ok: false, reason: `path does not exist: ${absPath}` }
   }
@@ -358,7 +378,7 @@ function recycleOnWindows(absPath: string): RecycleOutcome {
     "$ErrorActionPreference = 'Stop'",
     /* 路径经环境变量传入：避免空格、$、引号进脚本文本。 */
     '$target = $env:DSD_RECYCLE_TARGET',
-    'if (-not (Test-Path -LiteralPath $target)) { Write-Error "not found"; exit 2 }',
+    'if ($null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) { Write-Error "not found"; exit 2 }',
     `Add-Type -TypeDefinition '${csType}'`,
     '$op = New-Object DshShFileOpSingle+SHFILEOPSTRUCTW',
     '$op.wFunc = 3',
@@ -388,7 +408,7 @@ function recycleOnWindows(absPath: string): RecycleOutcome {
    * 仍给小段宽限，覆盖同卷/跨卷的收尾差异。
    */
   waitForGone(absPath, 3000)
-  if (existsSync(absPath)) {
+  if (entryExists(absPath)) {
     return { ok: false, reason: 'SHFileOperation returned success but the path still exists' }
   }
   return { ok: true }
@@ -431,7 +451,7 @@ function recycleOnMac(absPath: string): RecycleOutcome {
     return { ok: false, reason: `Finder delete failed: ${error instanceof Error ? error.message : String(error)}` }
   }
   waitForGone(absPath, 3000)
-  return existsSync(absPath) ? { ok: false, reason: 'Finder returned but the path still exists' } : { ok: true }
+  return entryExists(absPath) ? { ok: false, reason: 'Finder returned but the path still exists' } : { ok: true }
 }
 /**
  * Linux：优先 `gio trash`（GNOME/现代发行版都有），退回 `trash-put`。
@@ -453,7 +473,7 @@ function recycleOnLinux(absPath: string): RecycleOutcome {
     try {
       execFileSync(command, args, { timeout: COMMAND_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] })
       waitForGone(absPath, 3000)
-      if (!existsSync(absPath)) return { ok: true }
+      if (!entryExists(absPath)) return { ok: true }
       lastReason = `${command} returned but the path still exists`
     } catch (error) {
       lastReason = `${command} failed: ${error instanceof Error ? error.message : String(error)}`
@@ -474,7 +494,7 @@ function recycleOnLinux(absPath: string): RecycleOutcome {
 function waitForGone(absPath: string, timeoutMs: number): void {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (!existsSync(absPath)) return
+    if (!entryExists(absPath)) return
     // 同步短睡：这个函数在 async 上下文里被调用，但等待本身很短（最多 3 秒）。
     const buffer = new SharedArrayBuffer(4)
     Atomics.wait(new Int32Array(buffer), 0, 0, 100)
@@ -543,6 +563,11 @@ export function buildRecycleManyScript(): string {
 
   return [
     "$ErrorActionPreference = 'Stop'",
+    /* 结果写文件而非 stdout：大结果集不受子进程 maxBuffer 限制。 */
+    'function Write-DsdResult($ok, $fail, $moved, $errors) {',
+    '  $json = [pscustomobject]@{ ok = $ok; fail = $fail; moved = @($moved); errors = @($errors) } | ConvertTo-Json -Compress -Depth 4',
+    '  [System.IO.File]::WriteAllText($resultPath, $json, [System.Text.UTF8Encoding]::new($false))',
+    '}',
     /* 路径从文件读：命令行长度与路径数无关（审查 Critical-2）。 */
     "$targets = @(Get-Content -LiteralPath $listPath -Encoding UTF8 | Where-Object { $_ -ne '' })",
     /*
@@ -550,7 +575,12 @@ export function buildRecycleManyScript(): string {
      * 这里曾经漏改，还留着旧的 `OK=0 FAIL=0` 文本 —— parser 改成只认 JSON 后，
      * 空清单会被判成「解析失败」，一次本来无事发生的清理被记成 1 个失败。
      */
-    'if ($targets.Count -eq 0) { [pscustomobject]@{ ok = 0; fail = 0; errors = @() } | ConvertTo-Json -Compress -Depth 4; exit 0 }',
+    'if ($targets.Count -eq 0) { Write-DsdResult 0 0 @() @(); exit 0 }',
+    /* 快速路径仍用 IO Exists；只在它判不存在时用 Get-Item 识别悬空链接。 */
+    'function Test-DsdPresent($p) {',
+    '  if ([System.IO.File]::Exists($p) -or [System.IO.Directory]::Exists($p)) { return $true }',
+    '  return $null -ne (Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue)',
+    '}',
     /*
      * 一次遍历分拣「存在」与「不存在」：原实现跑了两遍 Where-Object，
      * 每遍都对同一路径做一次文件系统往返。
@@ -574,7 +604,7 @@ export function buildRecycleManyScript(): string {
     '$present = [System.Collections.Generic.List[string]]::new()',
     '$missing = [System.Collections.Generic.List[string]]::new()',
     'foreach ($t in $targets) {',
-    '  if ([System.IO.File]::Exists($t) -or [System.IO.Directory]::Exists($t)) { $present.Add($t) }',
+    '  if (Test-DsdPresent $t) { $present.Add($t) }',
     '  else { $missing.Add($t) }',
     '}',
     /*
@@ -587,7 +617,7 @@ export function buildRecycleManyScript(): string {
     '$errors = [System.Collections.Generic.List[object]]::new()',
     'foreach ($m in $missing) { $errors.Add([pscustomobject]@{ path = $m; message = "not found" }) }',
     'if ($present.Count -eq 0) {',
-    '  [pscustomobject]@{ ok = 0; fail = $missing.Count; moved = @(); errors = $errors.ToArray() } | ConvertTo-Json -Compress -Depth 4',
+    '  Write-DsdResult 0 $missing.Count @() $errors.ToArray()',
     '  exit 0',
     '}',
     /* 类型定义用单引号 here-string 交给 Add-Type。 */
@@ -630,11 +660,11 @@ export function buildRecycleManyScript(): string {
      * "moved to the recycle bin"，而不是"已确认可恢复"。
      */
     'foreach ($p in $present) {',
-    '  if ([System.IO.File]::Exists($p) -or [System.IO.Directory]::Exists($p)) {',
+    '  if (Test-DsdPresent $p) {',
     '    $errors.Add([pscustomobject]@{ path = $p; message = $rcText })',
     '  } else { $moved.Add($p) }',
     '}',
-    '[pscustomobject]@{ ok = $moved.Count; fail = $errors.Count; moved = $moved.ToArray(); errors = $errors.ToArray() } | ConvertTo-Json -Compress -Depth 4',
+    'Write-DsdResult $moved.Count $errors.Count $moved.ToArray() $errors.ToArray()',
   ]
     .join('\n')
     .replace('$CS_BODY_PLACEHOLDER', csType)
@@ -805,6 +835,7 @@ export async function recycleManyToSystemBin(absPaths: readonly string[]): Promi
     return { ok: false, recycled: 0, reason: `could not create the path list: ${message}` }
   }
   const listPath = path.join(listDir, 'paths.txt')
+  const resultPath = path.join(listDir, 'result.json')
 
   try {
     writeFileSync(listPath, absPaths.join('\n'), 'utf8')
@@ -822,26 +853,28 @@ export async function recycleManyToSystemBin(absPaths: readonly string[]): Promi
      *
      * 用回调版包成 Promise：宿主事件循环照常转，只让这次删除自己等。
      */
-    const stdout = await new Promise<string>((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       execFile(
         'powershell.exe',
         [
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          // 用 `& { }` 把 listPath 作为变量注入，脚本正文本身不含任何路径。
-          // 先切 UTF-8 输出，否则 5.1 在中文系统上用 GBK 写 stdout（见上）。
-          `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $listPath = '${listPath.replace(/'/g, "''")}'; ${script}`,
+          // 两个临时路径都作为 PowerShell 单引号字面量注入，含单引号也不会破裂。
+          `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ` +
+            `$listPath = ${quotePowerShellLiteral(listPath)}; ` +
+            `$resultPath = ${quotePowerShellLiteral(resultPath)}; ${script}`,
         ],
-        { timeout, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
-        (error, out) => {
+        // 结果走文件；子进程输出缓冲区只用于容纳诊断文本。
+        { timeout, windowsHide: true, maxBuffer: 64 * 1024 },
+        (error) => {
           if (error !== null) reject(error)
-          else resolve(String(out))
+          else resolve()
         },
       )
     })
 
-    const parsed = parseRecycleManyOutput(stdout)
+    const parsed = parseRecycleManyOutput(readFileSync(resultPath, 'utf8'))
     /*
      * ## 部分成功也照实报告（2026-11-04 审查 Important-7）
      *
@@ -1065,7 +1098,11 @@ function coerceRegistryRead(result: unknown): RegistryReadResult {
  */
 function runRegQuery(key: string, name?: string): RegQueryOutcome {
   const args = name === undefined ? ['query', key] : ['query', key, '/v', name]
-  const result = spawnSync('reg', args, { encoding: 'utf8', windowsHide: true })
+  const result = spawnSync('reg', args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: REG_COMMAND_TIMEOUT_MS,
+  })
   const status = result.status ?? null
   if (result.error !== undefined && result.error !== null) {
     return { status, spawnError: result.error.message }
@@ -1344,7 +1381,36 @@ export function detectPermanentDeleteRisk(
   if (platform !== 'win32') return { status: 'safe', risky: false }
 
   const read = options.readRegistry ?? createRegReader()
-  const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer'
+  const globalPolicies = [
+    readGlobalRecyclePolicy(read, 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer', 'HKCU'),
+    // 旧版/企业组策略使用的 machine hive；不能把 HKCU 的安全结论当成全局结论。
+    readGlobalRecyclePolicy(read, 'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer', 'HKLM'),
+  ]
+
+  // 已知致命优先；另一个 hive 读失败不能把已经证实的风险降级。
+  const risky = globalPolicies.find((policy) => policy.status === 'risky')
+  if (risky !== undefined) return risky
+  const unknownReasons = globalPolicies
+    .filter((policy) => policy.status === 'unknown')
+    .map((policy) => policy.reason)
+  if (unknownReasons.length > 0) {
+    return { status: 'unknown', risky: false, reason: unknownReasons.join('; ') }
+  }
+
+  // 两个 hive 都确认安全后，仍须检查每卷开关。
+  return detectPerVolumeNukeRisk(read, options.listVolumeKeys ?? listBitBucketVolumeKeys)
+}
+
+/**
+ * 读取一个 hive 上的全局 NoRecycleFiles 策略。
+ *
+ * 两个 hive 都是全局策略来源；任一读失败都不能被另一个 hive 的安全值掩盖。
+ */
+function readGlobalRecyclePolicy(
+  read: RegistryReader,
+  key: string,
+  hive: 'HKCU' | 'HKLM',
+): PermanentDeleteRisk {
   let raw: RegistryReadResult
   try {
     raw = coerceRegistryRead(read(key, 'NoRecycleFiles'))
@@ -1353,60 +1419,35 @@ export function detectPermanentDeleteRisk(
       status: 'unknown',
       risky: false,
       reason:
-        `could not read the NoRecycleFiles policy (${error instanceof Error ? error.message : String(error)}); ` +
-        'whether Windows will delete permanently is unknown',
+        `could not read the ${hive} NoRecycleFiles policy ` +
+        `(${error instanceof Error ? error.message : String(error)}); whether Windows will delete permanently is unknown`,
     }
   }
-
-  /*
-   * ## 只有"确认查询成功且值确实不存在"才是 safe（第三轮复审 R01）
-   *
-   * 旧实现在这里只判 `raw === undefined`，而生产适配器把**所有**异常也折成
-   * `undefined` —— 于是访问被拒绝、`reg.exe` 起不来、输出解析不了，全都走到
-   * `safe`，也就是"不问、直接进回收站"。
-   */
   if (raw.kind === 'error') {
-    return { status: 'unknown', risky: false, reason: raw.reason }
+    return { status: 'unknown', risky: false, reason: `${hive}: ${raw.reason}` }
   }
+  if (raw.kind === 'missing') return { status: 'safe', risky: false }
 
-  /*
-   * ## 每卷开关：即使全局策略确认没开，也要继续查（第四轮自检）
-   *
-   * `missing`（全局没设）不再是终点 —— 那是旧实现的第二个静默放行点。
-   */
-  const perVolume = detectPerVolumeNukeRisk(
-    read,
-    options.listVolumeKeys ?? listBitBucketVolumeKeys,
-  )
-  // 全局致命优先报，理由更直接。
-  if (raw.kind === 'value') {
-    const value = raw.value.trim().toLowerCase()
-    if (value === '1' || value === '0x1' || value === 'true') {
-      return {
-        status: 'risky',
-        risky: true,
-        reason:
-          'the NoRecycleFiles policy is enabled: Windows will permanently delete instead of using the recycle bin',
-      }
-    }
-    if (!(value === '0' || value === '0x0' || value === 'false')) {
-      /*
-       * 读到了值，但解析不出含义（`maybe`、被截断的输出、非预期类型）。
-       * 那同样是「不知道」—— 不能因为读到了字符串就当安全。
-       */
-      return {
-        status: 'unknown',
-        risky: false,
-        reason: `the NoRecycleFiles policy has an unrecognised value ("${value.slice(0, 40)}"); whether Windows will delete permanently is unknown`,
-      }
+  const value = raw.value.trim().toLowerCase()
+  if (value === '1' || value === '0x1' || value === 'true') {
+    return {
+      status: 'risky',
+      risky: true,
+      reason:
+        `the ${hive} NoRecycleFiles policy is enabled: ` +
+        'Windows will permanently delete instead of using the recycle bin',
     }
   }
-
-  /*
-   * 走到这里：全局策略确认安全。结论取决于每卷检查 ——
-   * 任一卷为 unknown 就必须是 unknown，不能因为"全局没事"就放行。
-   */
-  return perVolume
+  if (value === '0' || value === '0x0' || value === 'false') {
+    return { status: 'safe', risky: false }
+  }
+  return {
+    status: 'unknown',
+    risky: false,
+    reason:
+      `the ${hive} NoRecycleFiles policy has an unrecognised value ("${value.slice(0, 40)}"); ` +
+      'whether Windows will delete permanently is unknown',
+  }
 }
 
 /** 永久删除风险结论的缓存有效期。 */
@@ -1656,9 +1697,15 @@ export function assessQuota(
   } = {},
 ): QuotaAssessment {
   const platform = options.platform ?? process.platform
+  // 非法大小无法比较；即使配额策略不适用，也不能把它报成确定 within。
+  if (!Number.isFinite(sizeBytes) || sizeBytes < 0) {
+    return {
+      status: 'unknown',
+      reason: 'the target size is not a non-negative finite number, so recycle-bin quota risk cannot be verified',
+    }
+  }
   // 非 Windows 没有回收站配额；那是确认不适用。
   if (platform !== 'win32') return { status: 'within' }
-  if (sizeBytes < 0) return { status: 'within' }
 
   const readCapacity = options.readCapacityMb ?? readCapacityViaReg
   const listKeys = options.listVolumeKeys ?? listBitBucketVolumeKeys
@@ -1767,6 +1814,7 @@ function listBitBucketVolumeKeys(): string[] {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      timeout: REG_COMMAND_TIMEOUT_MS,
     })
     return out
       .split(/\r?\n/)
@@ -1794,6 +1842,7 @@ function readCapacityViaReg(volumeKey: string): number | undefined {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      timeout: REG_COMMAND_TIMEOUT_MS,
     })
     const line = out.split(/\r?\n/).find((l) => l.includes('MaxCapacity'))
     if (line === undefined) return undefined

@@ -21,7 +21,7 @@
  * @module dsh-safe-delete/match
  */
 
-import { lstatSync, readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, type Stats } from 'node:fs'
 import path from 'node:path'
 
 /** 一次最多枚举多少个条目。与 `describe` 的上限一致。 */
@@ -44,6 +44,10 @@ export interface MatchOptions {
   exclude?: string[]
   /** 当前时间戳（测试可注入）。 */
   now?: number
+  /** `readdirSync` 替身；用于验证剪枝发生在枚举之前。 */
+  readdirSync?: (dir: string) => string[]
+  /** `lstatSync` 替身。 */
+  lstatSync?: (target: string) => Stats
 }
 
 /** 挑选结果。 */
@@ -66,21 +70,34 @@ export interface MatchResult {
  * @returns 正则（未加锚点）。
  */
 function globToRegExp(glob: string): RegExp {
+  // 任意长度 * run 先折成 globstar，再合并 `**/****/**/` 这类重复段。
+  glob = glob
+    .replace(/\*{2,}/g, '**')
+    .replace(/(?:\*\*[\\/])+\*\*(?=$|[\\/])/g, '**')
   let out = ''
   let i = 0
   while (i < glob.length) {
     const c = glob[i] as string
     if (c === '*') {
-      if (glob[i + 1] === '*') {
-        // `**` 后跟分隔符时可跨层；否则等同于 `*`。
-        const after = glob[i + 2]
+      let starEnd = i + 1
+      while (glob[starEnd] === '*') starEnd += 1
+      if (starEnd - i >= 2) {
+        // 连续 globstar 只保留一个，避免 `.*` / 可选目录段嵌套回溯。
+        const after = glob[starEnd]
         if (after === '/' || after === '\\') {
+          let next = starEnd + 1
+          // `**/**/**/` 与单个 `**/` 等价；合并重复段。
+          while (glob[next] === '*' && glob[next + 1] === '*') {
+            const separator = glob[next + 2]
+            if (separator !== '/' && separator !== '\\') break
+            next += 3
+          }
           out += '(?:.*[\\\\/])?'
-          i += 3
+          i = next
           continue
         }
         out += '.*'
-        i += 2
+        i = starEnd
         continue
       }
       out += '[^\\\\/]*'
@@ -129,7 +146,14 @@ export function matchInTree(opts: MatchOptions): MatchResult {
   const cutoff = opts.olderThanMs === undefined ? undefined : now - opts.olderThanMs
 
   const includeRe = opts.pattern === undefined || opts.pattern === '' ? null : globToRegExp(opts.pattern)
-  const excludeRes = (opts.exclude ?? []).map((p) => globToRegExp(p))
+  const excludeRes = (opts.exclude ?? []).map((pattern) => {
+    const directoryOnly = /[\\/]$/.test(pattern)
+    const normalized = pattern.replace(/\\/g, '/').replace(/\/+$/, '')
+    // `latest/` 只匹配目录本身；`keep/**` 额外匹配 `keep/` 子树。
+    return { matcher: globToRegExp(normalized), directoryOnly }
+  })
+  const readdir = opts.readdirSync ?? readdirSync
+  const lstat = opts.lstatSync ?? lstatSync
 
   const hits: string[] = []
   let scanned = 0
@@ -153,7 +177,7 @@ export function matchInTree(opts: MatchOptions): MatchResult {
     if (truncated) return
     let names: string[]
     try {
-      names = readdirSync(dir)
+      names = readdir(dir)
     } catch {
       // 权限不足或目录消失：跳过，不影响其余部分。
       return
@@ -167,7 +191,7 @@ export function matchInTree(opts: MatchOptions): MatchResult {
       const full = path.join(dir, name)
       let st
       try {
-        st = lstatSync(full)
+        st = lstat(full)
       } catch {
         continue
       }
@@ -175,7 +199,11 @@ export function matchInTree(opts: MatchOptions): MatchResult {
       const rel = relOf(full)
 
       // 排除优先于包含：被排除的目录整棵跳过，省得白扫。
-      if (excludeRes.some((re) => re.test(rel))) continue
+      if (excludeRes.some(({ matcher, directoryOnly }) =>
+        directoryOnly
+          ? st.isDirectory() && matcher.test(rel)
+          : matcher.test(rel) || matcher.test(`${rel}/`),
+      )) continue
 
       if (st.isDirectory()) {
         walk(full)

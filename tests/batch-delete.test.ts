@@ -165,6 +165,31 @@ describe('safe_delete with paths (batch)', () => {
     expect(require('node:fs').existsSync(p), '应已移走').toBe(false)
   })
 
+  it('fails closed when recycle-bin mode has no permanent-delete risk provider', async () => {
+    let asked = 0
+    let recycled = 0
+    const { tools, work } = harness({
+      destination: 'recycle-bin',
+      requestApproval: async () => {
+        asked += 1
+        return 'rejected'
+      },
+      recyclerMany: () => {
+        recycled += 1
+        return { ok: true, recycled: 1 }
+      },
+    })
+    const file = join(work, 'unknown-policy.txt')
+    writeFileSync(file, 'keep me')
+
+    const result = await safeDeleteOf(tools).execute({ paths: [file] })
+
+    expect(result.ok).toBe(false)
+    expect(asked).toBe(1)
+    expect(recycled).toBe(0)
+    expect(require('node:fs').existsSync(file)).toBe(true)
+  })
+
   it('preview lists everything and moves nothing', async () => {
     const { tools, work, approvals } = harness({ confirmFileCount: 0, confirmBytes: 1 })
     const a = join(work, 'prev-a.txt')

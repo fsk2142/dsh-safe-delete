@@ -102,7 +102,8 @@ describe('hard refusals on the batch route', () => {
       },
     })
 
-    const result = (await tool.execute({ paths: ['C:\\'] } as never)) as { ok: boolean; text: string; error?: string }
+    const fsRoot = process.platform === 'win32' ? 'C:\\' : '/'
+    const result = (await tool.execute({ paths: [fsRoot] } as never)) as { ok: boolean; text: string; error?: string }
 
     expect(calls).toEqual([])
     expect(result.ok).toBe(false)

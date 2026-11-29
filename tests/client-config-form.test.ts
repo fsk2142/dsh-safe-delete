@@ -99,19 +99,18 @@ describe('SafeZoneSettings shared ConfigForm', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = await import('../src/client/index') as unknown as {
-      __setConfigFormForTest: (form: unknown) => void
-      __setRemoteForTest: (remote: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
     const source = fakeForm({ retentionDays: 2, confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 })
     let describeCalls = 0
-    mod.__setConfigFormForTest(source.form)
-    mod.__setRemoteForTest({ describe: async () => { describeCalls += 1; throw new Error('must use ConfigForm') } })
+    const remote = { describe: async () => { describeCalls += 1; throw new Error('must use ConfigForm') } }
 
     const root = createRoot(document.getElementById('root')!)
     try {
-      await act(async () => { root.render(React.createElement(mod.SafeZoneSettings as never)) })
+      await act(async () => {
+        root.render(React.createElement(SafeZoneSettings as never, {
+          dependencies: { form: source.form as never, remote: remote as never },
+        }))
+      })
       const retention = document.querySelector<HTMLInputElement>('#dsd-retentionDays')!
       const count = document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')!
       expect(retention.value).toBe('2')
@@ -136,8 +135,7 @@ describe('SafeZoneSettings shared ConfigForm', () => {
       expect(retention.value, 'a confirmed save clears its submitted draft').toBe('9')
     } finally {
       await act(async () => { root.unmount() })
-      mod.__setConfigFormForTest(undefined)
-      mod.__setRemoteForTest(undefined)
+
     }
     expect(source.listenerCount(), 'unmount releases the snapshot subscription').toBe(0)
   })
@@ -146,10 +144,7 @@ describe('SafeZoneSettings shared ConfigForm', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = await import('../src/client/index') as unknown as {
-      __setConfigFormForTest: (form: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
     let snapshot: FormSnapshot = {
@@ -172,10 +167,11 @@ describe('SafeZoneSettings shared ConfigForm', () => {
         return true
       },
     }
-    mod.__setConfigFormForTest(form)
     const root = createRoot(document.getElementById('root')!)
     try {
-      await act(async () => { root.render(React.createElement(mod.SafeZoneSettings as never)) })
+      await act(async () => {
+        root.render(React.createElement(SafeZoneSettings as never, { dependencies: { form: form as never } }))
+      })
       const retention = document.querySelector<HTMLInputElement>('#dsd-retentionDays')!
       await changeValue(act, retention, '3')
       const save = [...document.querySelectorAll('button')].find((button) => button.textContent === '保存')!
@@ -188,7 +184,7 @@ describe('SafeZoneSettings shared ConfigForm', () => {
     } finally {
       release()
       await act(async () => { root.unmount() })
-      mod.__setConfigFormForTest(undefined)
+
     }
   })
 })

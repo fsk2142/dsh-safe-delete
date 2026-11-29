@@ -447,10 +447,12 @@ export async function pruneNowForWorker(
       )
     }
 
-    // 每批都推进索引 —— 崩溃时已完成的部分不会重做。
+    // 每批都推进索引；成功后才删 manifest。若写索引失败，recycling 清单
+    // 仍保留，下次恢复扫描可据“两处都没有”清理悬空索引。
     if (outcome.removedIds.length > 0) {
       const gone = new Set(outcome.removedIds)
       await writeIndexFiltered(stateDir, (e) => !gone.has(e.id))
+      cleanupBatchDir(join(stateDir, BATCH_DIR, outcome.batchId))
     }
 
     /*
@@ -652,6 +654,21 @@ async function recycleBatch(
     }
   }
 
+  // 提交前先落盘 recycling；崩溃恢复据此知道系统调用可能已经发生。
+  if (updateManifestStatus(stateDir, batchId, 'recycling') === null) {
+    const restored = restoreMovedToItems(stateDir, batchItems, moved)
+    const remaining = existsSync(batchItems) ? readdirSync(batchItems) : []
+    if (remaining.length === 0) cleanupBatchDir(batchRoot)
+    return {
+      recycled: 0,
+      skipped: batch.length,
+      removedIds: [],
+      batchId,
+      vanished,
+      blockedReason: `the batch manifest could not be marked recycling (${restored.restored}/${moved.length} restored)`,
+    }
+  }
+
   /*
    * 阶段二：对**整个批次目录**调一次回收站。
    *
@@ -679,7 +696,7 @@ async function recycleBatch(
   if (recycleOutcome.ok) {
     const leftovers = existsSync(batchItems) ? readdirSync(batchItems) : []
     if (leftovers.length === 0) {
-      cleanupBatchDir(batchRoot)
+      // manifest 必须比索引提交活得更久；由 pruneNowForWorker 提交后清理。
       return { recycled: moved.length, skipped: failed.length, removedIds: moved.map((m) => m.id), batchId, vanished }
     }
     /*

@@ -35,7 +35,7 @@ import { makeFakeCtx } from './support/fake-ctx'
  */
 function setup() {
   const ctx = makeFakeCtx({ approvalPolicy: 'ask' })
-  apply(ctx as never, { stateDir: 'C:\\tmp\\state', confirmFileCount: 3, confirmBytes: 1024 } as never)
+  apply(ctx as never, { stateDir: process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/dsd-test-state', confirmFileCount: 3, confirmBytes: 1024 } as never)
   return ctx
 }
 

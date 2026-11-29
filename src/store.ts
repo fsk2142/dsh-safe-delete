@@ -13,10 +13,14 @@
  *      除此之外本文件不删任何用户数据。
  */
 
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   cpSync,
   existsSync,
+  fchmodSync,
+  fstatSync,
+  futimesSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -24,11 +28,13 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   renameSync,
   rmSync,
   rmdirSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
@@ -36,7 +42,7 @@ import path from 'node:path'
 
 import { normalize as normalizeForCompare } from './classify'
 import { describeTarget } from './describe'
-import { withIndexLock } from './index-lock'
+import { isIndexLockReleaseError, withIndexLock } from './index-lock'
 import { moveToSystemRecycleBin, type RecycleOutcome, type Recycler } from './recycle'
 import type { TargetDescription, TrashEntry } from './types'
 
@@ -69,6 +75,124 @@ const ITEMS_DIR = 'items'
 /** 保留天数的硬边界。与表单、斜杠命令的取值范围保持一致。 */
 const RETENTION_MIN_DAYS = 1
 const RETENTION_MAX_DAYS = 365
+
+/** 大文件复制回退的单块上限；峰值内存不随文件大小增长。 */
+const COPY_CHUNK_BYTES = 1024 * 1024
+
+/** source/entry claim 的等待上限与陈旧判据。 */
+const CLAIM_TIMEOUT_MS = 10_000
+const CLAIM_STALE_MS = 30_000
+const CLAIM_RETRY_MS = 10
+
+interface StoreClaim {
+  pid: number
+  at: number
+  token: string
+}
+
+/** 进程是否仍活着。 */
+function claimOwnerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 读取 claim；损坏内容无法证明归属，按占用处理。 */
+function readStoreClaim(file: string): StoreClaim | null {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<StoreClaim>
+    if (!Number.isFinite(parsed.pid) || !Number.isFinite(parsed.at) || typeof parsed.token !== 'string') return null
+    return { pid: parsed.pid as number, at: parsed.at as number, token: parsed.token }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 获取一把存储操作 claim（source 或 entry）。
+ *
+ * 与 index.lock 分开：重 I/O 不占索引锁，但同一源/条目仍须互斥。只在确认
+ * 陈旧 owner 已死亡后按 token 校验恢复；活 owner 永不接管。
+ */
+function storeClaimPath(stateDir: string, kind: 'source' | 'entry', key: string): string {
+  const digest = createHash('sha256').update(key).digest('hex')
+  return path.join(stateDir, '.claims', `${kind}-${digest}.lock`)
+}
+
+/** 获取单个 claim，返回 file/token 供调用方在 finally 释放。 */
+async function acquireStoreClaim(
+  stateDir: string,
+  kind: 'source' | 'entry',
+  key: string,
+): Promise<{ file: string; token: string }> {
+  const file = storeClaimPath(stateDir, kind, key)
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  const deadline = Date.now() + CLAIM_TIMEOUT_MS
+
+  for (;;) {
+    try {
+      writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { encoding: 'utf8', flag: 'wx' })
+      return { file, token }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw new Error(`cannot create ${kind} claim at ${file}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    if (Date.now() >= deadline) {
+      const holder = readStoreClaim(file)
+      if (holder === null || Date.now() - holder.at <= CLAIM_STALE_MS || claimOwnerAlive(holder.pid)) {
+        throw new Error(`the ${kind} is busy under another live operation (claim ${file}); retry after it finishes`)
+      }
+      // 超时后再次确认 token 与死亡状态，才恢复已崩溃 owner 的 claim。
+      const current = readStoreClaim(file)
+      if (current?.token !== holder.token || claimOwnerAlive(current.pid)) {
+        throw new Error(`the ${kind} claim changed while waiting (${file}); retry after it finishes`)
+      }
+      try {
+        unlinkSync(file)
+      } catch (removeError) {
+        throw new Error(`cannot recover stale ${kind} claim ${file}: ${String(removeError)}`)
+      }
+      continue
+    }
+    await new Promise((resolve) => setTimeout(resolve, CLAIM_RETRY_MS))
+  }
+}
+
+/** 只释放仍属于本 token 的 claim。 */
+function releaseStoreClaim(claim: { file: string; token: string }): void {
+  try {
+    if (readStoreClaim(claim.file)?.token === claim.token) unlinkSync(claim.file)
+  } catch {
+    /* claim 残留只会在 owner 死亡后按上述协议恢复 */
+  }
+}
+
+/** 按稳定顺序获取多个 claim，避免交叉批量互相死锁。 */
+async function withStoreClaims<T>(
+  stateDir: string,
+  kind: 'source' | 'entry',
+  keys: readonly string[],
+  job: () => Promise<T>,
+): Promise<T> {
+  mkdirSync(path.join(stateDir, '.claims'), { recursive: true })
+  const acquired: Array<{ file: string; token: string }> = []
+  try {
+    for (const key of [...new Set(keys)].sort()) acquired.push(await acquireStoreClaim(stateDir, kind, key))
+    return await job()
+  } finally {
+    for (const claim of acquired.reverse()) releaseStoreClaim(claim)
+  }
+}
+
+/** 单个 source/entry 操作的 claim 包装。 */
+async function withStoreClaim<T>(stateDir: string, kind: 'source' | 'entry', key: string, job: () => Promise<T>): Promise<T> {
+  return withStoreClaims(stateDir, kind, [key], job)
+}
 
 /**
  * 把保留天数收进安全区间。
@@ -533,7 +657,8 @@ export function isStrictlyUnder(child: string, parent: string): boolean {
   const c = normalizeForCompare(child)
   const p = normalizeForCompare(parent)
   if (c === p) return false
-  return c.startsWith(p + path.sep)
+  const prefix = p.endsWith(path.sep) ? p : p + path.sep
+  return c.startsWith(prefix)
 }
 
 /**
@@ -550,7 +675,8 @@ function isUnder(child: string, parent: string): boolean {
   const c = normalizeForCompare(child)
   const p = normalizeForCompare(parent)
   if (c === p) return true
-  return c.startsWith(p + path.sep)
+  const prefix = p.endsWith(path.sep) ? p : p + path.sep
+  return c.startsWith(prefix)
 }
 
 /**
@@ -694,6 +820,65 @@ async function stageInto(stateDir: string, absPath: string, opts: MoveOptions): 
   }
 }
 
+/** 回滚一个已暂存但未能写入索引的条目。 */
+function rollbackStagedEntry(stateDir: string, entry: TrashEntry): void {
+  const root = entryDir(stateDir, entry.id)
+  if (entry.crossVolume) {
+    try {
+      rmSync(root, { recursive: true, force: true })
+    } catch {
+      /* 回滚失败也要把原始索引错误抛出去 */
+    }
+    return
+  }
+  rollbackEntry(root, path.join(root, path.basename(entry.originalPath)), entry.originalPath)
+}
+
+/**
+ * 只在短暂的索引锁内提交已暂存条目。
+ *
+ * 重读最新索引，避免锁外准备期间覆盖其他进程的新增/删除；写入失败则把本批
+ * 内容原路回滚。跨卷源文件由调用方在提交成功后删除。
+ */
+async function commitStagedEntries(stateDir: string, staged: TrashEntry[]): Promise<void> {
+  if (staged.length === 0) return
+  try {
+    await serialized(stateDir, async () => {
+      const fresh = await readIndexForWrite(stateDir)
+      const ids = new Set(fresh.map((entry) => entry.id))
+      const collision = staged.find((entry) => ids.has(entry.id))
+      if (collision !== undefined) {
+        throw new Error(`safe-zone entry id ${collision.id} appeared in the index while staging`)
+      }
+      fresh.push(...staged)
+      await writeIndex(stateDir, fresh)
+    })
+  } catch (error) {
+    // 提交已落盘但锁释放失败：回滚会删掉索引仍引用的内容，必须原样上抛。
+    if (!isIndexLockReleaseError(error)) {
+      for (const entry of staged) rollbackStagedEntry(stateDir, entry)
+    }
+    throw error
+  }
+}
+
+/** 以有界重试分配唯一 id；单条与批量入口共用同一套碰撞语义。 */
+async function stageWithRetry(stateDir: string, absPath: string, opts: MoveOptions): Promise<TrashEntry> {
+  let lastError: unknown
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return await stageInto(stateDir, absPath, opts)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENTRY_ID_COLLISION') throw error
+      lastError = error
+    }
+  }
+  throw new Error(
+    `could not allocate a unique safe-zone id after 5 attempts: ` +
+      `${lastError instanceof Error ? lastError.message : String(lastError)}`,
+  )
+}
+
 /**
  * 把一个路径移入安全区。
  *
@@ -703,73 +888,16 @@ async function stageInto(stateDir: string, absPath: string, opts: MoveOptions): 
  * @returns 新条目。
  */
 export async function moveToSafeZone(stateDir: string, absPath: string, opts: MoveOptions): Promise<TrashEntry> {
-  return serialized(stateDir, async () => {
-    /*
-     * **先校验索引，再动文件。**
-     *
-     * 顺序在这里是安全性的核心：`stageInto` 会把源文件 rename 进安全区。
-     * 如果先移动、后读索引，那么索引损坏时文件已经被移走 —— 用户看到的
-     * 是"删除失败"，但文件其实已经不在原位，且没有索引记录能把它取回来。
-     *
-     * 先读则索引坏时一个字节都不动，源文件原地保持。
-     */
-    const entries = await readIndexForWrite(stateDir)
-
-    /*
-     * ## id 碰撞时重试（2026-11-01 审查 SD-21）
-     *
-     * `stageInto` 现在用非递归 `mkdir` 独占创建条目目录，碰撞时抛
-     * `ENTRY_ID_COLLISION`。这里重新生成 id 再试 —— 用户不该看到
-     * "duplicate entry id" 这种内部错误。
-     *
-     * 重试次数有限：连续 5 次碰撞意味着时钟或随机源出了问题，
-     * 那时应当明确失败而不是无限重试。
-     */
-    let entry: TrashEntry | undefined
-    let lastError: unknown
-    for (let attempt = 0; attempt < 5 && entry === undefined; attempt += 1) {
-      try {
-        entry = await stageInto(stateDir, absPath, opts)
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (code !== 'ENTRY_ID_COLLISION') throw error
-        lastError = error
-      }
-    }
-    if (entry === undefined) {
-      throw new Error(
-        `could not allocate a unique safe-zone id after 5 attempts: ` +
-          `${lastError instanceof Error ? lastError.message : String(lastError)}`,
-      )
-    }
-    entries.push(entry)
-    try {
-      await writeIndex(stateDir, entries)
-    } catch (error) {
-      /*
-       * 索引写失败：`items/<id>` 里的内容没有记录指向，必须收回。
-       *
-       * 非跨卷时内容是真的被 rename 进去了，只 `rmdirSync` 删不掉（目录非空），
-       * 必须先 `rollbackEntry` 把它搬回原路径。跨卷时是复制出来的副本，直接删。
-       */
-      const root = entryDir(stateDir, entry.id)
-      if (entry.crossVolume) {
-        try {
-          rmSync(root, { recursive: true, force: true })
-        } catch {
-          /* 回滚失败也要把原始错误抛出去 */
-        }
-      } else {
-        rollbackEntry(root, path.join(root, path.basename(entry.originalPath)), entry.originalPath)
-      }
-      throw error
-    }
+  const target = path.resolve(absPath)
+  return withStoreClaim(stateDir, 'source', normalizeForCompare(target), async () => {
+    // 锁外预检：索引损坏时一个字节都不动。
+    await readIndexForWrite(stateDir)
+    // describe/rename/copy 等重 I/O 在锁外；锁内只重读并提交索引。
+    const entry = await stageWithRetry(stateDir, target, opts)
+    await commitStagedEntries(stateDir, [entry])
 
     // 跨卷此刻才删源：索引已经落盘，即使进程立刻崩溃也能按 id 取回。
-    if (entry.crossVolume) {
-      rmSync(entry.originalPath, { recursive: true, force: true })
-    }
-
+    if (entry.crossVolume) rmSync(entry.originalPath, { recursive: true, force: true })
     return entry
   })
 }
@@ -803,62 +931,29 @@ export async function moveManyToSafeZone(
   absPaths: string[],
   opts: MoveOptions,
 ): Promise<Array<{ path: string; entry?: TrashEntry; error?: string }>> {
-  return serialized(stateDir, async () => {
-    /*
-     * 与 `moveToSafeZone` 同理：**先校验索引再动文件**。
-     *
-     * 批量版本更要注意：如果校验放在循环之后，索引损坏时整批文件都已经被
-     * rename 进安全区了，回滚 N 个远比提前拒绝代价大。
-     */
-    const entries = await readIndexForWrite(stateDir)
-
+  const targets = absPaths.map((item) => path.resolve(item))
+  return withStoreClaims(stateDir, 'source', targets.map(normalizeForCompare), async () => {
+    // 与单条入口相同：先锁外校验，整批准备期间不占索引锁。
+    await readIndexForWrite(stateDir)
     const results: Array<{ path: string; entry?: TrashEntry; error?: string }> = []
     const staged: TrashEntry[] = []
 
-    for (const p of absPaths) {
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index] as string
       try {
-        const entry = await stageInto(stateDir, p, opts)
+        const entry = await stageWithRetry(stateDir, target, opts)
         staged.push(entry)
-        results.push({ path: p, entry })
+        results.push({ path: absPaths[index] as string, entry })
       } catch (error) {
-        results.push({ path: p, error: error instanceof Error ? error.message : String(error) })
+        results.push({ path: absPaths[index] as string, error: error instanceof Error ? error.message : String(error) })
       }
     }
 
-    if (staged.length === 0) return results
-
-    // 一次写入：`entries` 是循环**之前**读到的那份（已验证可写）。
-    entries.push(...staged)
-    try {
-      await writeIndex(stateDir, entries)
-    } catch (error) {
-      /*
-       * 索引写失败：这一批的磁盘内容全都没有记录指向，必须逐个回滚，
-       * 否则会留下成批的孤儿目录。
-       */
-      for (const entry of staged) {
-        const root = entryDir(stateDir, entry.id)
-        if (entry.crossVolume) {
-          try {
-            rmSync(root, { recursive: true, force: true })
-          } catch {
-            /* 继续回滚其余条目 */
-          }
-        } else {
-          // 非跨卷：内容是真的被 rename 进去了，搬回原处才是正确回滚。
-          rollbackEntry(root, path.join(root, path.basename(entry.originalPath)), entry.originalPath)
-        }
-      }
-      throw error
-    }
-
-    // 跨卷的源在索引落盘后才删。
+    await commitStagedEntries(stateDir, staged)
+    // 跨卷的源在索引落盘后才删；source claims 到此仍持续持有。
     for (const entry of staged) {
-      if (entry.crossVolume) {
-        rmSync(entry.originalPath, { recursive: true, force: true })
-      }
+      if (entry.crossVolume) rmSync(entry.originalPath, { recursive: true, force: true })
     }
-
     return results
   })
 }
@@ -907,6 +1002,50 @@ export async function listSafeZoneUnordered(
 ): Promise<{ entries: TrashEntry[]; corrupt?: string }> {
   const { entries, corrupt } = await readIndexForRead(stateDir)
   return corrupt === undefined ? { entries } : { entries, corrupt }
+}
+
+/**
+ * 通过已持有的目标 fd 分块复制文件，并保留权限与时间戳。
+ *
+ * 源 fd 只在复制期间打开；任何读写或元数据错误都会上抛，调用方因此不会
+ * 删除安全区里的完整源。固定块大小避免大文件还原把整个文件读进内存。
+ */
+/** 关闭 fd；只有“已经关闭”的 EBADF 可忽略，其它错误必须传播。 */
+function closeFileDescriptor(fd: number): void {
+  try {
+    closeSync(fd)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EBADF') throw error
+  }
+}
+
+function copyFileChunked(source: string, destinationFd: number): void {
+  const sourceFd = openSync(source, 'r')
+  try {
+    const sourceStat = fstatSync(sourceFd)
+    const buffer = Buffer.allocUnsafe(COPY_CHUNK_BYTES)
+    let offset = 0
+    for (;;) {
+      const read = readSync(sourceFd, buffer, 0, buffer.length, offset)
+      if (read === 0) break
+      let written = 0
+      while (written < read) {
+        const count = writeSync(destinationFd, buffer, written, read - written, offset + written)
+        if (count <= 0) {
+          throw new Error(
+            `short write while restoring ${source}: ${offset + written} bytes copied, then no progress`,
+          )
+        }
+        written += count
+      }
+      offset += read
+    }
+    futimesSync(destinationFd, sourceStat.atime, sourceStat.mtime)
+    // 权限最后恢复，避免某些 POSIX 文件系统在改时间戳时清除 setuid/setgid。
+    fchmodSync(destinationFd, sourceStat.mode & 0o7777)
+  } finally {
+    closeFileDescriptor(sourceFd)
+  }
 }
 
 /**
@@ -1113,21 +1252,9 @@ function mergeDirectoryNoOverwrite(source: string, target: string, keepSource = 
       throw error
     }
     try {
-      const data = readFileSync(from)
-      let written = 0
-      while (written < data.length) {
-        const n = writeSync(fd, data, written, data.length - written, written)
-        if (n <= 0) {
-          throw new Error(`short write while restoring ${from}: ${written} of ${data.length} bytes`)
-        }
-        written += n
-      }
+      copyFileChunked(from, fd)
     } finally {
-      try {
-        closeSync(fd)
-      } catch {
-        /* 已经关了 */
-      }
+      closeFileDescriptor(fd)
     }
   }
 
@@ -1541,22 +1668,8 @@ function placeNoReplace(
        *
        * 现在循环推进 offset 直到写完。任何一次零进展都视为失败。
        */
-      const data = readFileSync(source)
-      let written = 0
-      while (written < data.length) {
-        const n = writeSync(fd, data, written, data.length - written, written)
-        if (n <= 0) {
-          /*
-           * 零/负进展：底层没有接受任何字节。继续循环会死循环，
-           * 必须失败 —— 内容仍在 source，调用方不会删它。
-           */
-          throw new Error(
-            `short write while restoring: ${written} of ${data.length} bytes written, then no progress`,
-          )
-        }
-        written += n
-      }
-      closeSync(fd)
+      copyFileChunked(source, fd)
+      closeFileDescriptor(fd)
     } catch (writeError) {
       /*
        * ## 失败时**不做任何清理**（2026-11-01 审查 SD-04）
@@ -1589,11 +1702,7 @@ function placeNoReplace(
        *
        * 宁可留下一个不完整的文件让用户判断，也不去动可能是别人的东西。
        */
-      try {
-        closeSync(fd)
-      } catch {
-        /* 已经关了 */
-      }
+      closeFileDescriptor(fd)
       throw writeError
     }
     rmSync(source, { force: true })
@@ -1714,38 +1823,28 @@ export async function restoreFromSafeZone(
    */
   onClaimed?: (candidate: string) => void,
 ): Promise<{ restoredTo: string }> {
-  return serialized(stateDir, async () => {
-    const entries = await readIndexForWrite(stateDir)
-    const entry = entries.find((e) => e.id === id)
-    if (entry === undefined) {
-      throw new Error(`unknown safe-zone id: ${id}`)
-    }
+  return withStoreClaim(stateDir, 'entry', id, async () => {
+  const entries = await readIndexForWrite(stateDir)
+  const entry = entries.find((e) => e.id === id)
+  if (entry === undefined) throw new Error(`unknown safe-zone id: ${id}`)
 
-    // 内容在 `items/<id>/<basename>`；取该目录下唯一的那个条目。
-    const source = resolveStoredContent(stateDir, id)
-    if (source === null) {
-      // 同 `placeNoReplace`：内容可能正在批次目录里等着被回收。
-      throw contentMissingError(stateDir, id)
-    }
+  const source = resolveStoredContent(stateDir, id)
+  if (source === null) throw contentMissingError(stateDir, id)
 
-    /*
-     * 一次调用完成搬迁：内容先到 staging，再以 no-replace 原语落到候选路径。
-     *
-     * 跨卷（EXDEV）由 `placeNoReplace` 内部处理成"复制到 staging 再删源"，
-     * 所以这里不再需要分两步判断。任何失败都会抛错并把内容位置写进消息，
-     * 索引保持不动 —— 用户可以重试或手工取回。
-     */
-    const destination = placeNoReplace(stateDir, id, source, entry.originalPath, onClaimed)
+  // 可能遍历/复制整棵树的还原在锁外完成；失败时索引保持不动。
+  const destination = placeNoReplace(stateDir, id, source, entry.originalPath, onClaimed)
+  await serialized(stateDir, async () => {
+    const fresh = await readIndexForWrite(stateDir)
+    await writeIndex(stateDir, fresh.filter((e) => e.id !== id))
+  })
 
-    // 取回后清掉空的条目目录，避免在安全区里留下空壳。
-    try {
-      rmSync(entryDir(stateDir, id), { recursive: true, force: true })
-    } catch {
-      /* 空壳残留不影响取回结果 */
-    }
-
-    await writeIndex(stateDir, entries.filter((e) => e.id !== id))
-    return { restoredTo: destination }
+  // 取回后清掉空的条目目录，避免在安全区里留下空壳。
+  try {
+    rmSync(entryDir(stateDir, id), { recursive: true, force: true })
+  } catch {
+    /* 空壳残留不影响取回结果 */
+  }
+  return { restoredTo: destination }
   })
 }
 
@@ -1836,78 +1935,74 @@ export async function destroyEntry(
   id: string,
   options: DestroyOptions = {},
 ): Promise<{ ok: true; via: 'recycle' | 'permanent' } | { ok: false; reason: string }> {
-  return serialized(stateDir, async () => {
-    const entries = await readIndexForWrite(stateDir)
-    const entry = entries.find((e) => e.id === id)
-    if (entry === undefined) {
-      throw new Error(`unknown safe-zone id: ${id}`)
-    }
+  return withStoreClaim(stateDir, 'entry', id, async () => {
+  const entries = await readIndexForWrite(stateDir)
+  const entry = entries.find((e) => e.id === id)
+  if (entry === undefined) throw new Error(`unknown safe-zone id: ${id}`)
 
-    const dir = entryDir(stateDir, id)
-    /*
-     * 双保险：即使索引被篡改（或来自不兼容版本），也绝不删到安全区之外。
-     *
-     * **必须用 `isStrictlyUnder`**：`items/` 根目录本身不是合法的"条目"。
-     * 用允许相等的 `isUnder` 时，`id='.'` 会让 `dir === items/` 通过检查，
-     * 于是整个安全区的条目被当成一个条目处理（2026-10-30 复审 SD-N01）。
-     */
-    const itemsRoot = path.join(stateDir, ITEMS_DIR)
-    if (!isStrictlyUnder(dir, itemsRoot)) {
+  const dir = entryDir(stateDir, id)
+  /*
+   * 双保险：即使索引被篡改（或来自不兼容版本），也绝不删到安全区之外。
+   * **必须用 `isStrictlyUnder`**：`items/` 根目录本身不是合法的"条目"。
+   */
+  const itemsRoot = path.join(stateDir, ITEMS_DIR)
+  if (!isStrictlyUnder(dir, itemsRoot)) {
+    throw new Error(
+      `refusing to destroy ${JSON.stringify(id)}: it resolves to ${dir}, ` +
+        `which is not a single entry directory under ${itemsRoot}`,
+    )
+  }
+  if (!isValidEntryId(id)) {
+    throw new Error(`refusing to destroy an entry with an illegal id: ${JSON.stringify(id)}`)
+  }
+
+  const commitRemoval = async (): Promise<void> => {
+    await serialized(stateDir, async () => {
+      const fresh = await readIndexForWrite(stateDir)
+      await writeIndex(stateDir, fresh.filter((e) => e.id !== id))
+    })
+  }
+  if (!existsSync(dir)) {
+    // 磁盘上已经没有了：只清理索引，不算失败。
+    await commitRemoval()
+    return { ok: true, via: 'permanent' }
+  }
+
+  /*
+   * 永久删除要显式授权。`reason` 与 `confirmedByUser` 缺一个就拒绝，
+   * 而不是"默认按更彻底的做"。
+   */
+  const permanent = options.permanent
+  if (permanent !== undefined) {
+    if (permanent.confirmedByUser !== true) {
       throw new Error(
-        `refusing to destroy ${JSON.stringify(id)}: it resolves to ${dir}, ` +
-          `which is not a single entry directory under ${itemsRoot}`,
+        'permanent deletion requires `confirmedByUser: true` — ' +
+          'only pass it when the user explicitly asked for permanent deletion, not merely to free space',
       )
     }
-    // 单独再校验一次 id —— 不依赖"路径恰好算对了"。
-    if (!isValidEntryId(id)) {
-      throw new Error(`refusing to destroy an entry with an illegal id: ${JSON.stringify(id)}`)
+    if (typeof permanent.reason !== 'string' || permanent.reason.trim() === '') {
+      throw new Error('permanent deletion requires a non-empty `reason` (it is recorded in the audit log)')
     }
-    if (!existsSync(dir)) {
-      // 磁盘上已经没有了：只清理索引，不算失败。
-      await writeIndex(stateDir, entries.filter((e) => e.id !== id))
-      return { ok: true, via: 'permanent' }
-    }
+  }
 
-    /*
-     * 永久删除要显式授权。`reason` 与 `confirmedByUser` 缺一个就拒绝，
-     * 而不是"默认按更彻底的做"。
-     */
-    const permanent = options.permanent
-    if (permanent !== undefined) {
-      if (permanent.confirmedByUser !== true) {
-        throw new Error(
-          'permanent deletion requires `confirmedByUser: true` — ' +
-            'only pass it when the user explicitly asked for permanent deletion, not merely to free space',
-        )
-      }
-      if (typeof permanent.reason !== 'string' || permanent.reason.trim() === '') {
-        throw new Error('permanent deletion requires a non-empty `reason` (it is recorded in the audit log)')
-      }
+  let via: 'recycle' | 'permanent' = 'permanent'
+  if (permanent === undefined) {
+    const recycler = options.recycler ?? moveToSystemRecycleBin
+    // 回收调用可能很慢；在索引锁外执行，失败时条目仍留在安全区。
+    let outcome: RecycleOutcome
+    try {
+      outcome = await recycler(dir)
+    } catch (error) {
+      outcome = { ok: false, reason: error instanceof Error ? error.message : String(error) }
     }
+    if (!outcome.ok) return { ok: false, reason: outcome.reason }
+    via = 'recycle'
+  } else {
+    rmSync(dir, { recursive: true, force: true })
+  }
 
-    let via: 'recycle' | 'permanent' = 'permanent'
-    if (permanent === undefined) {
-      const recycler = options.recycler ?? moveToSystemRecycleBin
-      // 包一层 try：recycler 自身抛错（假实现、平台 API 异常）也必须降级成
-      // 「跳过这一条」，不能让异常冒出去中断整轮清理 —— 那样后面的条目连尝试
-      // 都没有，而且调用方拿不到任何说明。
-      let outcome: RecycleOutcome
-      try {
-        outcome = recycler(dir)
-      } catch (error) {
-        outcome = { ok: false, reason: error instanceof Error ? error.message : String(error) }
-      }
-      if (!outcome.ok) {
-        // 关键：不删除，把原因带回去。
-        return { ok: false, reason: outcome.reason }
-      }
-      via = 'recycle'
-    } else {
-      rmSync(dir, { recursive: true, force: true })
-    }
-
-    await writeIndex(stateDir, entries.filter((e) => e.id !== id))
-    return { ok: true, via }
+  await commitRemoval()
+  return { ok: true, via }
   })
 }
 

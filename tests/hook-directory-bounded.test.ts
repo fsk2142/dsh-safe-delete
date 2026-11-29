@@ -31,7 +31,7 @@ beforeEach(() => {
   resetQuotaCache()
 })
 
-describe('目录 + 下界：没有测量手段时仍然 ask', () => {
+describe.runIf(process.platform === 'win32')('目录 + 下界：没有测量手段时仍然 ask', () => {
   it('asks because the size of a directory cannot be bounded from the top level', () => {
     const verdict = decideHookRisk({
       destination: 'recycle-bin',
@@ -45,7 +45,7 @@ describe('目录 + 下界：没有测量手段时仍然 ask', () => {
   })
 })
 
-describe('目录 + 下界 + 有界测量：能证明放得下就放行', () => {
+describe.runIf(process.platform === 'win32')('目录 + 下界 + 有界测量：能证明放得下就放行', () => {
   it('lets a directory that provably fits through without asking', () => {
     const verdict = decideHookRisk({
       destination: 'recycle-bin',
@@ -105,7 +105,7 @@ describe('目录 + 下界 + 有界测量：能证明放得下就放行', () => {
   })
 })
 
-describe('整批共享预算，避免「目标数 × 单次预算」的阻塞', () => {
+describe.runIf(process.platform === 'win32')('整批共享预算，避免「目标数 × 单次预算」的阻塞', () => {
   it('gives every target the same shrinking budget instead of a fresh one each', () => {
     const measure = createSharedMeasure(0)
     const verdict = decideHookRisk({

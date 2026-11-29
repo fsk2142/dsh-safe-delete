@@ -18,7 +18,7 @@ import { makeFakeCtx } from './support/fake-ctx'
 describe('unresolvable shell delete under the never policy', () => {
   it('asks when the approval policy is ask', async () => {
     const ctx = makeFakeCtx({ approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir: 'C:\\tmp\\state' })
+    apply(ctx as never, { stateDir: process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/dsd-test-state' })
     const decision = await ctx.preExecute({
       name: 'pwsh',
       arguments: { command: 'Get-ChildItem C:\\Work | Remove-Item -Recurse' },
@@ -39,7 +39,7 @@ describe('unresolvable shell delete under the never policy', () => {
    */
   it('denies an unresolvable destructive command instead of allowing it', async () => {
     const ctx = makeFakeCtx({ approvalPolicy: 'never' })
-    apply(ctx as never, { stateDir: 'C:\\tmp\\state' })
+    apply(ctx as never, { stateDir: process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/dsd-test-state' })
     const decision = await ctx.preExecute({
       name: 'pwsh',
       arguments: { command: 'Get-ChildItem C:\\Work | Remove-Item -Recurse' },
@@ -52,7 +52,7 @@ describe('unresolvable shell delete under the never policy', () => {
   it('still denies a resolvable recursive delete under never', async () => {
     // 降级只针对「看不清」的情况；目标明确的递归删除仍然拒绝。
     const ctx = makeFakeCtx({ approvalPolicy: 'never' })
-    apply(ctx as never, { stateDir: 'C:\\tmp\\state' })
+    apply(ctx as never, { stateDir: process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/dsd-test-state' })
     const decision = await ctx.preExecute({
       name: 'pwsh',
       arguments: { command: 'Remove-Item -Recurse -Force C:\\Work\\x' },
@@ -62,7 +62,7 @@ describe('unresolvable shell delete under the never policy', () => {
 
   it('still blocks a dangerous but resolvable path under never', async () => {
     const ctx = makeFakeCtx({ approvalPolicy: 'never' })
-    apply(ctx as never, { stateDir: 'C:\\tmp\\state' })
+    apply(ctx as never, { stateDir: process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/dsd-test-state' })
     const decision = await ctx.preExecute({
       name: 'pwsh',
       arguments: { command: 'Remove-Item C:\\Users\\alice\\.dsh\\profiles\\desktop\\package.json' },
@@ -75,7 +75,7 @@ describe('unresolvable shell delete under the never policy', () => {
     // 没有审批服务 ≠ 用户选择了 never。这种情况保持 ask，
     // 让管线按它自己的 fail-closed 规则处理，而不是我们替它放行。
     const ctx = makeFakeCtx({ approval: undefined, approvalPolicy: undefined })
-    apply(ctx as never, { stateDir: 'C:\\tmp\\state' })
+    apply(ctx as never, { stateDir: process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/dsd-test-state' })
     const decision = await ctx.preExecute({
       name: 'pwsh',
       arguments: { command: 'Get-ChildItem C:\\Work | Remove-Item -Recurse' },

@@ -15,8 +15,16 @@
  * @module dsh-safe-delete/client
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { ReactElement } from 'react'
+import {
+  Component,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
+import type { FocusEvent, ReactElement, ReactNode } from 'react'
 import en from '../../locale/en.json'
 import zh from '../../locale/zh.json'
 
@@ -361,37 +369,45 @@ function asConfigForm(value: unknown): ConfigForm | undefined {
   return candidate as ConfigForm
 }
 
-/**
- * 注入 remote（**仅测试用**）。
- *
- * 为什么需要它：组件通过模块变量拿 remote，`apply` 才能在真实宿主里填这个值。
- * 但测试里没有宿主，没有这个入口就无法把组件挂到真实 DOM 上驱动交互 ——
- * 而「只测纯函数、不测交互」正是「单位选了存不进去」连续两版没被发现的原因。
- *
- * @param remote 假的 settings remote。
- */
-/** 测试与诊断用本地化读取；生产渲染使用宿主传入的 t。 */
-export function __translateForTest(locale: 'zh' | 'en', key: LocaleKey): string {
-  return DICTIONARIES[locale][key]
+/** 可选的显式依赖只用于隔离测试；真实槽位仍从 apply 捕获的宿主服务读取。 */
+export interface SafeZoneSettingsDependencies {
+  remote?: SettingsRemote
+  form?: ConfigForm
 }
 
-/** 表单字段的只读视图（测试用：断言控件类型与候选项）。 */
-export function __fieldsForTest(): ReadonlyArray<FieldSpec> {
-  return FIELDS
-}
+/** 本地错误边界：设置子树渲染失败时只替换这张卡片，不拖垮宿主插件页。 */
+class SettingsErrorBoundary extends Component<
+  { t: Translate; children: ReactNode },
+  { failed: boolean }
+> {
+  override state: { failed: boolean } = { failed: false }
 
-/** 删除去向控件（测试用）。 */
-export function __destinationFieldForTest(): FieldSpec {
-  return DESTINATION_FIELD
-}
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true }
+  }
 
-export function __setRemoteForTest(remote: SettingsRemote | undefined): void {
-  settingsRemote = remote
-}
-
-/** 注入共享 ConfigForm（仅测试用；生产路径由 apply 捕获 forms.get）。 */
-export function __setConfigFormForTest(form: unknown): void {
-  settingsForm = asConfigForm(form)
+  override render(): ReactNode {
+    if (this.state.failed) {
+      return (
+        <section
+          role="alert"
+          style={{
+            border: '1px solid var(--dsw-alias-state-error-primary, #d33)',
+            borderRadius: 'var(--dsw-radius-lg, 12px)',
+            background: 'var(--dsw-alias-bg-layer-2, transparent)',
+            padding: '14px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '4px',
+          }}
+        >
+          <span style={{ fontWeight: 600, fontSize: '13px' }}>{this.props.t('settingsTitle')}</span>
+          <span style={{ fontSize: '12px', lineHeight: '1.6' }}>{this.props.t('renderError')}</span>
+        </section>
+      )
+    }
+    return this.props.children
+  }
 }
 
 /**
@@ -409,7 +425,13 @@ function currentForm(): ConfigForm | undefined {
 }
 
 /** 表单组件。 */
-export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {}): ReactElement {
+export function SafeZoneSettings({
+  t = defaultTranslate,
+  dependencies,
+}: {
+  t?: Translate
+  dependencies?: SafeZoneSettingsDependencies
+} = {}): ReactElement {
   const [values, setValues] = useState<Record<string, unknown>>({})
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [message, setMessage] = useState('')
@@ -422,6 +444,8 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
   const [confirmingClean, setConfirmingClean] = useState(false)
   /** 读到的修订号：宿主的并发围栏，写入必须带上它。 */
   const [revision, setRevision] = useState<number | undefined>(undefined)
+  /** 清理二次确认的自动退避句柄；取消、重设与卸载都必须清除。 */
+  const cleanTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   /**
    * 写入在途的**同步**守卫。
    *
@@ -447,7 +471,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
   // remote 由 `apply` 里的 `ctx.inject(['remote.settings'], …)` 异步填入，
   // 可能在首次渲染之后才就绪。所以这里不用 `useMemo`（它只算一次），
   // 而是在 effect 里读，必要时短暂重试。
-  const remote = currentRemote()
+  const remote = dependencies?.remote ?? currentRemote()
 
   /*
    * 每次渲染把最新的表单状态同步到 ref。
@@ -462,7 +486,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
    * 配置值必须从 apply 保存的 `forms.get(NAMESPACE)` 控制器读取：快照是同步的，
    * subscribe 才会让外部配置更新无需重挂载就进入表单。
    */
-  const form = currentForm()
+  const form = dependencies?.form ?? currentForm()
   const subscribeForm = useCallback(
     (listener: () => void) => form?.subscribe(listener) ?? emptySubscribe(),
     [form],
@@ -508,7 +532,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
     const load = async (): Promise<void> => {
       // 等 remote 就绪（最多约 2 秒）。用轮询而不是订阅：宿主没有暴露
       // 「remote 可用」的通知，而这个等待只发生在打开配置页的那一次。
-      let resolved = currentRemote()
+      let resolved = remote
       for (let i = 0; i < 20 && resolved === undefined && alive; i += 1) {
         await new Promise((resolve) => {
           setTimeout(resolve, 100)
@@ -566,17 +590,15 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
   const setField = useCallback((key: string, raw: string): void => {
     // 用 `<key>.draft` 保存用户的原始输入：不要覆盖从配置读到的真实值，
     // 否则下一次渲染就没法再换算回显示单位了。
+    /*
+     * 输入事件与保存点击可能在同一批更新里，React 会延迟函数式 updater。
+     * 因此先基于同步 ref 构造下一状态，再把它交给 setValues；不能只在
+     * updater 内写 ref，否则 save 仍可能读到旧草稿。
+     */
+    const patch = { [`${key}.draft`]: raw }
+    valuesRef.current = { ...valuesRef.current, ...patch }
     setValues((prev) => {
-      const next = { ...prev, [`${key}.draft`]: raw }
-      /*
-       * 同步镜像到 ref。
-       *
-       * `save` 里有 `await`，之后才判断"是否还有未提交的编辑"。那时闭包
-       * 里的 `values` 是保存开始时的快照，看不到用户在等待期间的输入。
-       *
-       * 只靠渲染时同步（`valuesRef.current = values`）不够：输入事件与
-       * 保存回填可能在同一批更新里，中间没有渲染。
-       */
+      const next = { ...prev, ...patch }
       valuesRef.current = next
       return next
     })
@@ -599,7 +621,14 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
    * @param unit 单位字面量。
    */
   const setFieldUnit = useCallback((key: string, unit: string): void => {
-    setValues((prev) => ({ ...prev, [`${key}.unit`]: unit }))
+    // 与 setField 相同：同一批更新里也要让保存读取到最新单位。
+    const patch = { [`${key}.unit`]: unit }
+    valuesRef.current = { ...valuesRef.current, ...patch }
+    setValues((prev) => {
+      const next = { ...prev, ...patch }
+      valuesRef.current = next
+      return next
+    })
     // 单位变了意味着「有未保存的改动」，与改数值同等对待。
     setSaved(false)
   }, [])
@@ -618,11 +647,11 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
    * @param raw 输入框里的原始文本（显示单位下的数字）。
    * @returns 换算后的字节或整数；不合法时 undefined。
    */
-  const coerce = useCallback((spec: FieldSpec, raw: unknown): number | undefined => {
+  const coerce = useCallback((spec: FieldSpec, raw: unknown, source: Record<string, unknown>): number | LocaleKey | undefined => {
     const text = typeof raw === 'string' ? raw.trim() : String(raw ?? '')
-    if (text === '') return spec.min === 0 ? 0 : undefined
+    if (text === '') return spec.min === 0 ? 0 : 'invalidNumber'
     const amount = Number(text)
-    if (!Number.isFinite(amount) || amount < 0) return undefined
+    if (!Number.isFinite(amount) || amount < 0) return 'invalidNumber'
 
     // 第一步：把显示数值换算成真实单位（字节或整数）。
     let value: number
@@ -637,8 +666,8 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
        * 现在缺省时用 `naturalBytesUnit(current)` —— 与显示侧同一个判定。
        * 用户显式切换过单位时仍以 `values` 为准。
        */
-      const chosenBytesUnit = values[`${spec.key}.unit`]
-      const currentBytes = numericOf(values, spec.key, spec.fallback)
+      const chosenBytesUnit = source[`${spec.key}.unit`]
+      const currentBytes = numericOf(source, spec.key, spec.fallback)
       const bytesUnit =
         chosenBytesUnit === 'MB' || chosenBytesUnit === 'GB'
           ? chosenBytesUnit
@@ -656,8 +685,8 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
     }
 
     // 第二步：拿**换算后**的值和边界比较。
-    if (spec.min !== undefined && value < spec.min) return undefined
-    if (spec.max !== undefined && value > spec.max) return undefined
+    if (spec.min !== undefined && value < spec.min) return 'belowMinimum'
+    if (spec.max !== undefined && value > spec.max) return 'aboveMaximum'
     /*
      * ## bytes 的额外下限：0 或 ≥1 MB（2026-11-01 审查 SD-22）
      *
@@ -670,9 +699,9 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
      * 这里按契约拒绝：非 0 但小于 1 MB → 不合法。
      * 不能简单把 `min` 设成 MB —— 那会连 `0`（关闭）一起拒掉。
      */
-    if (spec.kind === 'bytes' && value !== 0 && value < MB) return undefined
+    if (spec.kind === 'bytes' && value !== 0 && value < MB) return 'belowBytesMinimum'
     return value
-  }, [values])
+  }, [])
 
   /**
    * 取某个字段**当前显示在输入框里的数值**（不含单位）。
@@ -783,10 +812,13 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
      * 现在：这里记下每个字段**提交时**的显示值与单位。回填时只有与快照
      * **不同**的草稿才保留（那是用户在保存期间新编辑的）。
      */
+    // 点击保存与上一次输入可能处于同一批 React 更新；提交必须读取同步 ref，
+    // 而不是渲染闭包里尚未刷新的 values。
+    const submittedValues = valuesRef.current
     const submittedDrafts: Record<string, string> = {}
     const submittedUnits: Record<string, string> = {}
     for (const spec of FIELDS) {
-      const d = values[`${spec.key}.draft`]
+      const d = submittedValues[`${spec.key}.draft`]
       if (typeof d === 'string') submittedDrafts[spec.key] = d
       /*
        * ## 记**有效**单位，不只是显式设置过的（2026-11-02 定版终审 F-02）
@@ -805,28 +837,32 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
        * 现在记"提交时界面实际显示的单位"：显式值的优先，否则按底值算自然单位。
        */
       if (spec.kind === 'bytes') {
-        const explicit = values[`${spec.key}.unit`]
-        const currentBytes = numericOf(values, spec.key, spec.fallback)
+        const explicit = submittedValues[`${spec.key}.unit`]
+        const currentBytes = numericOf(submittedValues, spec.key, spec.fallback)
         submittedUnits[spec.key] =
           explicit === 'MB' || explicit === 'GB' ? explicit : naturalBytesUnit(currentBytes)
       } else {
-        const u = values[`${spec.key}.unit`]
+        const u = submittedValues[`${spec.key}.unit`]
         if (typeof u === 'string') submittedUnits[spec.key] = u
       }
     }
     const nextErrors: Record<string, string> = {}
     const payload: Record<string, unknown> = {}
     for (const spec of FIELDS) {
-      const draft = values[`${spec.key}.draft`]
-      const unitChanged = typeof values[`${spec.key}.unit`] === 'string'
+      const draft = submittedValues[`${spec.key}.draft`]
+      const unitChanged = typeof submittedValues[`${spec.key}.unit`] === 'string'
       if (typeof draft === 'string' || (unitChanged && spec.kind === 'bytes')) {
         // 用户改过**数值或单位**：把当前显示值换算成字节。
         //
         // 为什么单位变了也要走这条路：只切单位不改数值时，最终要保存的数**变了**
         // （1 GB → 1 MB）。走下面的"没改过"分支会把旧值原样写回，用户的单位
         // 选择被静默丢弃。
-        const displayValue = typeof draft === 'string' ? draft : displayValueOf(spec, values)
-        const value = coerce(spec, displayValue)
+        const displayValue = typeof draft === 'string' ? draft : displayValueOf(spec, submittedValues)
+        const value = coerce(spec, displayValue, submittedValues)
+        if (typeof value === 'string') {
+          nextErrors[spec.key] = t(value)
+          continue
+        }
         if (value === undefined) {
           nextErrors[spec.key] = t('invalidNumber')
           continue
@@ -836,7 +872,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
       }
       // 没改过：`values[key]` 已经是配置里的真实值（字节或整数），原样写回。
       // 若也走 coerce，会被当成 GB 再乘一次 —— 直接放大 1073741824 倍。
-      const current = numericOf(values, spec.key, spec.fallback)
+      const current = numericOf(submittedValues, spec.key, spec.fallback)
       payload[spec.key] = current
     }
     setErrors(nextErrors)
@@ -851,7 +887,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
     setSaving(true)
     setMessage('')
     try {
-      const activeRemote = currentRemote()
+      const activeRemote = dependencies?.remote ?? currentRemote()
       if (form === undefined && activeRemote?.mutate === undefined) {
         setMessage(t('saveUnavailable'))
         return
@@ -939,13 +975,18 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
              * 看不到用户等待期间的输入。
              */
             const liveValues = valuesRef.current
-            const hasNewerEdit = Object.entries(submittedDrafts).some(([fieldKey, submitted]) => {
-              const live = liveValues[`${fieldKey}.draft`]
-              return typeof live === 'string' && live !== submitted
+            const hasNewerEdit = FIELDS.some((spec) => {
+              const live = liveValues[`${spec.key}.draft`]
+              return typeof live === 'string' && live !== submittedDrafts[spec.key]
             })
-            const hasNewerUnit = Object.entries(submittedUnits).some(([fieldKey, submitted]) => {
-              const live = liveValues[`${fieldKey}.unit`]
-              return typeof live === 'string' && live !== submitted
+            const hasNewerUnit = FIELDS.some((spec) => {
+              const explicit = liveValues[`${spec.key}.unit`]
+              const liveUnit = spec.kind === 'bytes'
+                ? explicit === 'MB' || explicit === 'GB'
+                  ? explicit
+                  : naturalBytesUnit(numericOf(liveValues, spec.key, spec.fallback))
+                : typeof explicit === 'string' ? explicit : undefined
+              return liveUnit !== submittedUnits[spec.key]
             })
 
             setValues((prev) => {
@@ -1078,7 +1119,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
       savingRef.current = false
       setSaving(false)
     }
-  }, [coerce, form, readActiveView, remote, revision, t, values, mutateSettings])
+  }, [coerce, dependencies?.remote, form, readActiveView, remote, revision, t, mutateSettings])
 
   /**
    * 是否有未保存的改动。
@@ -1106,13 +1147,31 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
    * 8 秒后自动退回：避免用户点了第一下就走开，下次回来看到的是「确定清理」，
    * 一不留神就真清了。
    */
+  const clearCleanTimer = useCallback((): void => {
+    if (cleanTimerRef.current !== undefined) {
+      clearTimeout(cleanTimerRef.current)
+      cleanTimerRef.current = undefined
+    }
+  }, [])
+
+  useEffect(() => clearCleanTimer, [clearCleanTimer])
+
+  const cancelClean = useCallback((): void => {
+    clearCleanTimer()
+    setConfirmingClean(false)
+  }, [clearCleanTimer])
+
   const armClean = useCallback((): void => {
+    clearCleanTimer()
     setConfirmingClean(true)
     setMessage('')
-    // 用 effect 里的定时器更严谨，但这里只是一个 UI 退避，直接 setTimeout 足够，
-    // 且组件卸载后 setState 在 React 18+ 是空操作，不会告警。
-    setTimeout(() => setConfirmingClean(false), 8000)
-  }, [])
+    const timer = setTimeout(() => {
+      if (cleanTimerRef.current !== timer) return
+      cleanTimerRef.current = undefined
+      setConfirmingClean(false)
+    }, 8000)
+    cleanTimerRef.current = timer
+  }, [clearCleanTimer])
 
   /**
    * `choice` 控件：点一下就把选中的值写进配置。
@@ -1122,7 +1181,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
    */
   const chooseValue = useCallback(
     async (key: string, value: string): Promise<void> => {
-      const remote = currentRemote()
+      const remote = dependencies?.remote ?? currentRemote()
       if (form?.mutate === undefined && remote?.mutate === undefined) {
         setMessage(t('saveUnavailable'))
         return
@@ -1162,7 +1221,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
         setSaving(false)
       }
     },
-    [form, readActiveView, t, mutateSettings],
+    [dependencies?.remote, form, readActiveView, t, mutateSettings],
   )
 
 
@@ -1234,7 +1293,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
    * 因此这里要做的只是**写一个数字**，真正的清理在宿主侧发生。
    */
   const runClean = useCallback(async (): Promise<void> => {
-    const activeRemote = currentRemote()
+    const activeRemote = dependencies?.remote ?? currentRemote()
     if (form?.mutate === undefined && activeRemote?.mutate === undefined) {
       setMessage(t('cleanUnavailable'))
       return
@@ -1277,9 +1336,10 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
       setCleaning(false)
       // 无论成功失败都退出确认态：成功了界面会随插件重载刷新，失败则让用户
       // 重新走一遍确认，而不是停在那里、再点一下就又发一次请求。
+      clearCleanTimer()
       setConfirmingClean(false)
     }
-  }, [cleaning, form, readActiveView, revision, t, mutateSettings])
+  }, [cleaning, clearCleanTimer, dependencies?.remote, form, readActiveView, revision, t, mutateSettings])
 
   /**
    * 状态卡片：加载中/出错也用同一套容器，避免布局跳动。 */
@@ -1340,12 +1400,28 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
     background: 'var(--dsw-alias-bg-layer-1, transparent)',
     color: 'var(--dsw-alias-label-primary, inherit)',
     font: 'inherit',
-    outline: 'none',
     boxSizing: 'border-box',
   })
 
+  /** 键盘/鼠标聚焦都给出可见轮廓；JSDOM 不计算 :focus-visible，需直接设置。 */
+  const showFocusOutline = (event: FocusEvent<HTMLInputElement | HTMLSelectElement>): void => {
+    event.currentTarget.style.outline = '2px solid #3355ff'
+    event.currentTarget.style.outlineOffset = '2px'
+  }
+  const clearFocusOutline = (event: FocusEvent<HTMLInputElement | HTMLSelectElement>): void => {
+    event.currentTarget.style.outline = ''
+    event.currentTarget.style.outlineOffset = ''
+  }
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '4px 0' }}>
+    <div className="dsd-settings" style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '4px 0' }}>
+      <style>{`
+        .dsd-settings input:focus-visible,
+        .dsd-settings select:focus-visible {
+          outline: 2px solid var(--dsw-alias-brand-primary, #3355ff);
+          outline-offset: 2px;
+        }
+      `}</style>
       {/*
         诊断面板在 **ready 状态也要显示**。
         原来只放在 loading / error 分支里，于是最需要它的场景（"读到了但读的是空"、
@@ -1435,6 +1511,8 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
                   aria-invalid={errors[spec.key] !== undefined}
                   value={display}
                   onChange={(event) => setField(spec.key, event.target.value)}
+                  onFocus={showFocusOutline}
+                  onBlur={clearFocusOutline}
                   inputMode="decimal"
                   style={fieldStyle(errors[spec.key] !== undefined)}
                 />
@@ -1466,6 +1544,8 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
                         : naturalBytesUnit(current)
                     }
                     onChange={(event) => setFieldUnit(spec.key, event.target.value)}
+                    onFocus={showFocusOutline}
+                    onBlur={clearFocusOutline}
                     style={{ ...fieldStyle(false), width: '76px' }}
                   >
                     <option value="GB">GB</option>
@@ -1632,7 +1712,7 @@ export function SafeZoneSettings({ t = defaultTranslate }: { t?: Translate } = {
             </button>
             <button
               type="button"
-              onClick={() => setConfirmingClean(false)}
+              onClick={cancelClean}
               disabled={cleaning}
               style={{
                 padding: '6px 16px',
@@ -1863,7 +1943,11 @@ export function apply(ctx: ClientContext): void {
           // 宿主为这个 locale 命名空间注入 t；文案随宿主语言切换重渲染。
           ({ t, view }: { t: Translate; view: 'summary' | 'page' }) => {
             if (view === 'summary') return t('settingsSummary')
-            return <SafeZoneSettings t={t} />
+            return (
+              <SettingsErrorBoundary t={t}>
+                <SafeZoneSettings t={t} />
+              </SettingsErrorBoundary>
+            )
           },
         )
         // 成功用 info 级别（不是 error）：控制台里红字会被读成失败。

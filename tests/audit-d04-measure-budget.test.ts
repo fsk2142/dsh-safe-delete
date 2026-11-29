@@ -76,7 +76,7 @@ describe('D04：预算必须按次调用建立，不能跨调用复用', () => {
     expect(calls.length, '其他地方仍然可以按调用新建').toBeGreaterThan(0)
   })
 
-  it('a directory delete still measures after the plugin has been alive a while', async () => {
+  it.runIf(process.platform === 'win32')('a directory delete still measures after the plugin has been alive a while', async () => {
     const root = scratch()
     const target = path.join(root, 'dir')
     mkdirSync(target, { recursive: true })

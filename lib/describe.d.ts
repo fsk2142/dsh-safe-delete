@@ -1,4 +1,5 @@
 import { a as TargetDescription, t as BoundedMeasure } from "./chunks/types.js";
+import { Stats } from "node:fs";
 //#region src/describe.d.ts
 /**
  * 有界枚举的墙钟预算。
@@ -57,6 +58,19 @@ export declare function measureTreeBounded(absPath: string, limitBytes: number, 
   budgetMs?: number;
   now?: () => number;
 }): BoundedMeasure;
+/** `describeTarget` 的遍历选项；fs/clock 注入用于确定性测试与边界防护。 */
+export interface DescribeTargetOptions {
+  /** 是否统计目录内容；缺省 `true`。 */
+  stats?: boolean;
+  /** 绝对墙钟截止时间（毫秒）；到期后停止枚举并标记 `statsIncomplete`。 */
+  deadline?: number;
+  /** 时钟，测试可注入。 */
+  now?: () => number;
+  /** `lstatSync` 替身。 */
+  lstatSync?: (target: string) => Stats;
+  /** `readdirSync` 替身。 */
+  readdirSync?: (dir: string) => string[];
+}
 /**
  * 只量**顶层直接子项**的总大小，不递归。
  *
@@ -90,7 +104,5 @@ export declare function shallowBytes(dir: string): number;
  * @param absPath 目标绝对路径。
  * @param options.stats 是否统计目录内容；缺省 `true`（保持原有行为）。
  */
-export declare function describeTarget(absPath: string, options?: {
-  stats?: boolean;
-}): TargetDescription;
+export declare function describeTarget(absPath: string, options?: DescribeTargetOptions): TargetDescription;
 //#endregion

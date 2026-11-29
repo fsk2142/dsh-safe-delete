@@ -138,20 +138,16 @@ describe('SD-09: the size threshold keeps its unit when saved', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     const { remote, calls } = fakeRemote(initial)
-    mod.__setRemoteForTest(remote)
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
 
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     // 等 describe() 的异步回填。
     await act(async () => {

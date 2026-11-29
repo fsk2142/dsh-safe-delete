@@ -14,12 +14,15 @@ import { readFileSync } from 'node:fs'
  *
  * 这组测试同时断言"有卡片"和"项内无边框"，缺一个都会退回旧形态。
  */
-const source = readFileSync('src/client/index.tsx', 'utf8')
+// Git 可能在 Windows 上检出 CRLF；布局锚点统一在 LF 视图里定位，
+// 否则多行标记一个都匹配不上，真正布局回归反而被假失败淹没。
+const source = readFileSync('src/client/index.tsx', 'utf8').replace(/\r\n?/g, '\n')
 
-/** 截取某标记之后的片段。 */
+/** 截取某标记之后的片段；锚点缺失时让调用方的定位断言失败。 */
 function sliceAfter(marker: string, length = 900): string {
   const at = source.indexOf(marker)
-  return at < 0 ? '' : source.slice(at, at + length)
+  if (at < 0) throw new Error(`form-metrics anchor not found: ${marker}`)
+  return source.slice(at, at + length)
 }
 
 describe('settings form layout', () => {
@@ -68,8 +71,10 @@ describe('settings form layout', () => {
     expect(confirmBlock, '确认态缺少确定按钮').toContain('确定清理')
     expect(confirmBlock, '确认态缺少取消按钮').toContain('取消')
 
-    // 确认态必须能自动撤销，避免用户离开后按钮停在"确定"。
-    expect(source, '确认态应自动退回').toMatch(/setTimeout\(\(\) => setConfirmingClean\(false\)/)
+    // 确认态必须能自动撤销；实现用存储的句柄在 8 秒后退回，
+    // 并在取消/重设/卸载时清除旧定时器。
+    expect(source, '确认态应设置 8 秒退避').toMatch(/const timer = setTimeout\([\s\S]*?8000\)/)
+    expect(source, '退避定时器必须存储').toContain('cleanTimerRef.current = timer')
   })
 
   it('does not draw dividers between settings', () => {

@@ -1,5 +1,5 @@
 import { a as TargetDescription, i as DeleteTargetSnapshot, n as Classification, o as TrashEntry, r as DeleteExecutionSnapshot, t as BoundedMeasure } from "./types.js";
-import { n as RecycleManyOutcome, t as PermanentDeleteRisk } from "./recycle.js";
+import { i as RecycleManyOutcome, t as PermanentDeleteRisk } from "./recycle.js";
 //#region src/classify.d.ts
 /** 分类所需的路径事实。 */
 interface ClassifyEnv {
@@ -101,8 +101,8 @@ interface DeleteContext {
    */
   executionSnapshot?: DeleteExecutionSnapshot;
 }
-/** 取当前永久删除风险；生产接线传惰性读取器，测试可传固定值。 */
-declare function permanentRiskOf(ctx: Pick<DeleteContext, 'permanentDeleteRisk'>): PermanentDeleteRisk | undefined;
+/** 取当前永久删除风险；provider 缺失时按未知处理，绝不能默认为安全。 */
+declare function permanentRiskOf(ctx: Pick<DeleteContext, 'permanentDeleteRisk'>): PermanentDeleteRisk;
 /** 审批结果。 */
 type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 /** 判定结论：需要哪些确认理由。 */
@@ -213,6 +213,23 @@ declare function decideGate(target: string, description: TargetDescription, ctx:
  *
  * 所以动手之前就要把这两件事说清楚。
  */
+interface SpaceForecastContext {
+  stateDir: string;
+  crossVolumeCopy?: boolean;
+  /** 卷身份读取器；跟随 symlink，POSIX 的 `st_dev` 即挂载点身份。 */
+  statSync?: (target: string) => {
+    dev: number;
+  };
+  /** 旧注入名兼容；`statSync` 存在时优先使用。 */
+  lstatSync?: (target: string) => {
+    dev: number;
+  };
+  /** 文件系统容量读取器（测试可注入）。 */
+  statfsSync?: (target: string) => {
+    bavail: number;
+    bsize: number;
+  };
+}
 interface SpaceForecast {
   /** 源与安全区是否真的在不同卷上（按盘符/挂载点判断，不看开关）。 */
   crossesVolumes: boolean;
@@ -239,7 +256,7 @@ interface SpaceForecast {
  * @param target 源路径（用于判断卷）。
  * @returns 预估结果。
  */
-declare function forecastSpace(description: TargetDescription, ctx: Pick<DeleteContext, 'stateDir' | 'crossVolumeCopy'>, target: string): Promise<SpaceForecast>;
+declare function forecastSpace(description: TargetDescription, ctx: SpaceForecastContext, target: string): Promise<SpaceForecast>;
 /**
  * 把跨卷风险写成给人看的说明。没有风险时返回空数组。
  *
@@ -347,4 +364,4 @@ declare function describeRecycled(result: Extract<DeleteResult, {
  */
 declare function hardRefusal(target: string, stateDir: string): string | undefined;
 //#endregion
-export { verifyTargetSnapshot as A, isDriveRoot as C, redactReason as D, permanentRiskOf as E, verifyExecutionTarget as O, humanBytes as S, normalizeDestination as T, describePreview as _, DeleteResult as a, forecastSpace as b, approvalFailureText as c, boundReason as d, captureTargetSnapshot as f, describeMoved as g, describeApprovalRequest as h, DeleteRequest as i, ClassifyEnv as j, verifyTargetIdentity as k, approveGate as l, deletePath as m, DeleteContext as n, GateDecision as o, decideGate as p, DeleteDestination as r, SpaceForecast as s, ApprovalOutcome as t, approveRecycleRisk as u, describeRecycled as v, isInsideStateDir as w, hardRefusal as x, describeSpaceRisks as y };
+export { verifyTargetIdentity as A, humanBytes as C, permanentRiskOf as D, normalizeDestination as E, ClassifyEnv as M, redactReason as O, hardRefusal as S, isInsideStateDir as T, describeMoved as _, DeleteResult as a, describeSpaceRisks as b, SpaceForecastContext as c, approveRecycleRisk as d, boundReason as f, describeApprovalRequest as g, deletePath as h, DeleteRequest as i, verifyTargetSnapshot as j, verifyExecutionTarget as k, approvalFailureText as l, decideGate as m, DeleteContext as n, GateDecision as o, captureTargetSnapshot as p, DeleteDestination as r, SpaceForecast as s, ApprovalOutcome as t, approveGate as u, describePreview as v, isDriveRoot as w, forecastSpace as x, describeRecycled as y };

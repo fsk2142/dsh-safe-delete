@@ -4,10 +4,24 @@
  * 为什么需要它：`safe_zone_list` 只回答"安全区里现在有什么"，回答不了
  * "昨天谁删了什么、当时为什么被拦"。出了问题要事后追查时，只有这份流水账能给答案。
  *
- * 格式：JSONL（一行一条），追加写。不读改，因此不会被并发写坏；读侧按行容错。
+ * 格式：JSONL（一行一条），追加写。写入与有界轮转共用一把跨进程锁；
+ * 读侧按行容错，并在返回前统一脱敏。
  */
 
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from 'node:fs'
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 
 /** 事件类型。 */
@@ -37,42 +51,185 @@ export function journalPath(stateDir: string): string {
   return path.join(stateDir, 'journal.jsonl')
 }
 
+/** 当前日志的轮转阈值与保留归档数。单条超大记录可能短暂超过阈值。 */
+const JOURNAL_MAX_BYTES = 1024 * 1024
+const JOURNAL_ROTATIONS = 2
+const JOURNAL_LOCK = 'journal.lock'
+const JOURNAL_LOCK_ATTEMPTS = 200
+const JOURNAL_LOCK_RETRY_MS = 5
+const JOURNAL_LOCK_STALE_MS = 30_000
+
+interface JournalLockHolder {
+  pid: number
+  at: number
+  token: string
+}
+
+/** 读取审计锁；旧版裸 token 或损坏内容无法证明 owner 状态，按不可恢复处理。 */
+function readJournalLock(file: string): JournalLockHolder | null {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<JournalLockHolder>
+    if (!Number.isFinite(parsed.pid) || !Number.isFinite(parsed.at) || typeof parsed.token !== 'string') return null
+    return { pid: parsed.pid as number, at: parsed.at as number, token: parsed.token }
+  } catch {
+    return null
+  }
+}
+
+/** 进程是否仍活着。 */
+function journalOwnerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 获取审计写入锁；只在确认陈旧 owner 已死亡后按 token 校验恢复。 */
+function acquireJournalLock(stateDir: string): (() => void) | null {
+  mkdirSync(stateDir, { recursive: true })
+  const file = path.join(stateDir, JOURNAL_LOCK)
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  let recovered = false
+  for (let attempt = 0; attempt < JOURNAL_LOCK_ATTEMPTS; attempt += 1) {
+    try {
+      writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { encoding: 'utf8', flag: 'wx' })
+      return () => {
+        try {
+          const holder = readJournalLock(file)
+          if (holder?.token === token) unlinkSync(file)
+        } catch {
+          /* 锁释放失败不阻断主流程；保守地不删除可能属于别人的锁 */
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null
+      if (!recovered) {
+        const holder = readJournalLock(file)
+        if (
+          holder !== null &&
+          Date.now() - holder.at > JOURNAL_LOCK_STALE_MS &&
+          !journalOwnerAlive(holder.pid)
+        ) {
+          // 恢复前再次读取并核对 token，活锁或已重建锁永不删除。
+          const current = readJournalLock(file)
+          if (current?.token === holder.token) {
+            try {
+              unlinkSync(file)
+              recovered = true
+              continue
+            } catch {
+              return null
+            }
+          }
+        }
+      }
+      if (attempt + 1 < JOURNAL_LOCK_ATTEMPTS) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, JOURNAL_LOCK_RETRY_MS)
+      }
+    }
+  }
+  return null
+}
+
+/** 在写入锁内按固定归档数轮转；任何不确定错误都上抛并跳过本次审计。 */
+function rotateJournalIfNeeded(file: string, incomingBytes: number): void {
+  let size: number
+  try {
+    size = statSync(file).size
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  if (size === 0 || size + incomingBytes <= JOURNAL_MAX_BYTES) return
+
+  rmSync(`${file}.${JOURNAL_ROTATIONS}`, { force: true })
+  for (let index = JOURNAL_ROTATIONS - 1; index >= 1; index -= 1) {
+    try {
+      renameSync(`${file}.${index}`, `${file}.${index + 1}`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  renameSync(file, `${file}.1`)
+}
+
+/** 在写入锁内追加一个不超过阈值（或单行天然更大）的 JSONL 块。 */
+function appendJournalChunk(file: string, lines: string[]): void {
+  const body = `${lines.join('\n')}\n`
+  const bodyBytes = Buffer.byteLength(body, 'utf8')
+  const oversized = bodyBytes > JOURNAL_MAX_BYTES
+  rotateJournalIfNeeded(file, bodyBytes)
+  // 半行修复：锁内只检查一次，避免并发追加把两条记录拼到同一行。
+  let needsLeadingNewline = false
+  if (existsSync(file)) {
+    try {
+      const size = statSync(file).size
+      if (size > 0) {
+        const fd = openSync(file, 'r')
+        try {
+          const buf = Buffer.alloc(1)
+          readSync(fd, buf, 0, 1, size - 1)
+          needsLeadingNewline = buf[0] !== 0x0a
+        } finally {
+          closeSync(fd)
+        }
+      }
+    } catch {
+      needsLeadingNewline = false
+    }
+  }
+  appendFileSync(file, `${needsLeadingNewline ? '\n' : ''}${body}`, 'utf8')
+  // 单行天然超过阈值时，写完后立即隔离到最新归档；current 保持不存在/受控。
+  if (oversized) rotateJournalIfNeeded(file, 0)
+}
+
+/** 审计字段的统一凭据脱敏规则。 */
+const AUDIT_SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
+  // URL userinfo：保留主机与路径，只抹掉用户/密码部分。
+  { pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, replacement: '$1[redacted]@' },
+  // 私钥块可能跨行，先于单行规则处理。
+  {
+    pattern: /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g,
+    replacement: '[redacted-private-key]',
+  },
+  { pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, replacement: 'Bearer [redacted]' },
+  {
+    pattern: /\b(authorization\s*[:=]\s*)(?:bearer\s+|basic\s+)?[^\s,;"']+/gi,
+    replacement: '$1[redacted]',
+  },
+  {
+    pattern:
+      /\b(password|passwd|pwd|token|access[_-]?token|refresh[_-]?token|api[_-]?key|account[_-]?key|access[_-]?key|shared[_-]?key|auth|sig|signature|secret|client[_-]?secret|credentials?)\b(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"']+)/gi,
+    replacement: '$1$2[redacted]',
+  },
+]
+
+/** 抹掉文本中可识别的凭据；普通路径与业务说明保持不变。 */
+function redactAuditText(text: string): string {
+  let out = text
+  for (const { pattern, replacement } of AUDIT_SECRET_PATTERNS) out = out.replace(pattern, replacement)
+  return out
+}
+
+/** 写入与读取共用同一脱敏入口；at 由调用方决定默认值。 */
+function redactAuditRecord<T extends Omit<AuditRecord, 'at'> & { at?: string }>(record: T): T {
+  return {
+    ...record,
+    ...(record.target === undefined ? {} : { target: redactAuditText(record.target) }),
+    ...(record.tool === undefined ? {} : { tool: redactAuditText(record.tool) }),
+    ...(record.detail === undefined ? {} : { detail: redactAuditText(record.detail) }),
+  }
+}
+
 /**
  * 追加一条审计记录。
  *
  * 刻意不抛错：审计写失败不该让一次删除失败 —— 那会让"记录"变成"功能"。
  */
 export function appendAudit(stateDir: string, record: Omit<AuditRecord, 'at'> & { at?: string }): void {
-  try {
-    mkdirSync(stateDir, { recursive: true })
-    const line = JSON.stringify({ at: record.at ?? new Date().toISOString(), ...record })
-
-    // 若上一次写入被中途杀掉、留下了没有换行结尾的半行，直接追加会把新记录拼到
-    // 那一行上去，导致**两条一起丢失**。所以先补一个换行，让新记录独立成行。
-    const file = journalPath(stateDir)
-    let needsLeadingNewline = false
-    if (existsSync(file)) {
-      try {
-        const size = statSync(file).size
-        if (size > 0) {
-          const fd = openSync(file, 'r')
-          try {
-            const buf = Buffer.alloc(1)
-            readSync(fd, buf, 0, 1, size - 1)
-            needsLeadingNewline = buf[0] !== 0x0a
-          } finally {
-            closeSync(fd)
-          }
-        }
-      } catch {
-        needsLeadingNewline = false
-      }
-    }
-
-    appendFileSync(file, `${needsLeadingNewline ? '\n' : ''}${line}\n`, 'utf8')
-  } catch {
-    /* 审计失败不阻断主流程 */
-  }
+  appendAuditBatch(stateDir, [record])
 }
 
 /**
@@ -102,32 +259,35 @@ export function appendAuditBatch(
 ): void {
   if (records.length === 0) return
   try {
-    mkdirSync(stateDir, { recursive: true })
     const file = journalPath(stateDir)
     const now = new Date().toISOString()
-    const lines = records.map((r) => JSON.stringify({ at: r.at ?? now, ...r }))
-
-    // 半行修复：只在**批首**检查一次。
-    let needsLeadingNewline = false
-    if (existsSync(file)) {
-      try {
-        const size = statSync(file).size
-        if (size > 0) {
-          const fd = openSync(file, 'r')
-          try {
-            const buf = Buffer.alloc(1)
-            readSync(fd, buf, 0, 1, size - 1)
-            needsLeadingNewline = buf[0] !== 0x0a
-          } finally {
-            closeSync(fd)
-          }
+    const lines = records.map((r) => {
+      const safe = redactAuditRecord(r)
+      return JSON.stringify({ ...safe, at: r.at ?? now })
+    })
+    const release = acquireJournalLock(stateDir)
+    if (release === null) return
+    try {
+      /*
+       * 普通批次保持一次追加；超大批批按完整 JSONL 行拆块，每块单独轮转。
+       * 这样 current 始终受 1 MiB 阈值约束，单批大小不再成为绕过上限的缺口。
+       */
+      let chunkLines: string[] = []
+      let chunkBytes = 0
+      for (const line of lines) {
+        const lineBytes = Buffer.byteLength(`${line}\n`, 'utf8')
+        if (chunkLines.length > 0 && chunkBytes + lineBytes > JOURNAL_MAX_BYTES) {
+          appendJournalChunk(file, chunkLines)
+          chunkLines = []
+          chunkBytes = 0
         }
-      } catch {
-        needsLeadingNewline = false
+        chunkLines.push(line)
+        chunkBytes += lineBytes
       }
+      if (chunkLines.length > 0) appendJournalChunk(file, chunkLines)
+    } finally {
+      release()
     }
-
-    appendFileSync(file, `${needsLeadingNewline ? '\n' : ''}${lines.join('\n')}\n`, 'utf8')
   } catch {
     /* 审计失败不阻断主流程 */
   }
@@ -173,7 +333,17 @@ export function readAudit(stateDir: string, limit = 20): AuditRecord[] {
   const wanted = Math.trunc(limit)
   if (!Number.isFinite(wanted) || wanted <= 0) return []
 
-  const file = journalPath(stateDir)
+  const records: AuditRecord[] = []
+  const current = journalPath(stateDir)
+  for (let index = 0; index <= JOURNAL_ROTATIONS && records.length < wanted; index += 1) {
+    const file = index === 0 ? current : `${current}.${index}`
+    records.push(...readAuditFile(file, wanted - records.length))
+  }
+  return records
+}
+
+/** 从单个日志文件的尾部读取至多 wanted 条；文件缺失或不可读时返回空。 */
+function readAuditFile(file: string, wanted: number): AuditRecord[] {
   let size: number
   try {
     size = statSync(file).size
@@ -271,7 +441,9 @@ function parseTail(text: string, wanted: number): AuditRecord[] {
     if (line === '') continue
     try {
       const parsed = JSON.parse(line) as AuditRecord
-      if (typeof parsed.at === 'string' && typeof parsed.event === 'string') records.push(parsed)
+      if (typeof parsed.at === 'string' && typeof parsed.event === 'string') {
+        records.push(redactAuditRecord(parsed))
+      }
     } catch {
       /* 跳过损坏的行（半行、或进程被杀时写坏的结尾） */
     }

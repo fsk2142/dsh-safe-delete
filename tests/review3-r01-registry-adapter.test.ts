@@ -115,7 +115,7 @@ describe('R01/T02：确认不存在才是 safe', () => {
       'missing',
     )
 
-    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: read })
+    const r = detectPermanentDeleteRisk({ platform: 'win32', readRegistry: read, listVolumeKeys: () => ['HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{vol}'] })
     expect(r.status, '确认没有这条策略 = 确认回收站生效').toBe('safe')
     expect(r.risky).toBe(false)
   })

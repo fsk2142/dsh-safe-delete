@@ -1,4 +1,4 @@
-import { r as Recycler, t as PermanentDeleteRisk } from "./chunks/recycle.js";
+import { o as Recycler, t as PermanentDeleteRisk } from "./chunks/recycle.js";
 //#region src/cleanup-run.d.ts
 /**
  * 后台回收前的安全闸门结论。

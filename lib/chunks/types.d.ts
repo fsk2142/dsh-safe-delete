@@ -79,12 +79,26 @@ type BoundedMeasure =
 interface DeleteExecutionSnapshot {
   /** 本次获批的删除去向；volatile 配置在审批后变化时，执行体仍必须使用它。 */
   destination: 'safe-zone' | 'recycle-bin';
+  /** 批准时的保留期；执行时配置变化必须拒绝。 */
+  retentionDays: number;
+  /** 批准时的条目数确认阈值。 */
+  confirmFileCount: number;
+  /** 批准时的字节数确认阈值。 */
+  confirmBytes: number;
+  /** 批准时是否允许跨卷复制。 */
+  crossVolumeCopy: boolean;
   /** 钩子看到的每个目标身份；目录还记录当时统计出的条目数与字节数。 */
   targets: DeleteTargetSnapshot[];
   /** 模式删除在钩子阶段不枚举目标；这张卡明确覆盖执行时枚举出的集合。 */
   pattern?: boolean;
   /** 模式删除的 root 身份；root 被换成链接或另一目录时拒绝枚举。 */
   root?: DeleteTargetSnapshot;
+  /** 审批时冻结的 match 选择器。 */
+  match?: string;
+  /** 审批时冻结的 olderThan 选择器。 */
+  olderThan?: string;
+  /** 审批时冻结的 exclude 选择器；数组副本不可被调用方后续改写。 */
+  exclude?: readonly string[];
   /** 本次是否已经覆盖"路径危险 / 超过确认阈值"这类门禁。 */
   gateApproved: boolean;
   /** 本次是否已经覆盖"回收站策略或配额可能导致永久删除"这类风险。 */

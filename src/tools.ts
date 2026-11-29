@@ -136,28 +136,28 @@ export interface ToolDeps {
   env: ClassifyEnv
   /** 请求用户授权；无审批通道时返回 `'unavailable'`。 */
   requestApproval: (reason: string) => Promise<ApprovalOutcome>
-  retentionDays: number
+  retentionDays: number | (() => number)
   /**
    * 是否按保留期自动清理（默认 true）。
    *
    * 关掉后安全区只增不减，需要手动清理。
    */
-  autoPrune?: boolean
+  autoPrune?: boolean | (() => boolean)
   /**
    * 单次删除的条目数阈值：超过就额外要一次人工确认。
    *
    * `0` 表示不启用。与路径分级相互独立 —— 两者任一命中都要确认。
    */
-  confirmFileCount?: number
+  confirmFileCount?: number | (() => number)
   /** 单次删除的字节数阈值：超过就额外要一次人工确认。`0` 表示不启用。 */
-  confirmBytes?: number
+  confirmBytes?: number | (() => number)
   /**
    * 跨卷时是否允许「复制 + 删源」。
    *
    * 从配置透传到删除核心 —— 不透传的话这个开关只在 schema 与 README 里存在，
    * 用户打开它毫无效果。
    */
-  crossVolumeCopy?: boolean
+  crossVolumeCopy?: boolean | (() => boolean)
   /**
    * 可替换的「移入回收站」实现（仅测试用）。
    *
@@ -170,13 +170,13 @@ export interface ToolDeps {
    *
    * 缺省 `safe-zone`：旧调用方与旧配置都不受影响。
    */
-  destination?: DeleteDestination
+  destination?: DeleteDestination | (() => DeleteDestination)
   /**
    * 可替换的「批量移入回收站」实现（仅测试用）。
    *
    * 回收站模式下整批交给它一次，而不是每条一次进程。
    */
-  recyclerMany?: (absPaths: readonly string[]) => RecycleManyOutcome
+  recyclerMany?: (absPaths: readonly string[]) => RecycleManyOutcome | Promise<RecycleManyOutcome>
   /**
    * 预先算好的「删除会被永久执行」风险。
    *
@@ -264,7 +264,7 @@ function clampLimit(raw: unknown): number {
 
 function makeTool(spec: {
   name: string
-  description: string
+  description: string | (() => string)
   parameters: Record<string, JsonSchemaProperty & { required?: boolean }>
   execute: (args: Record<string, unknown>, context?: unknown) => Promise<ToolResult>
   /** 每次执行前的钩子（用于按间隔触发清理）。钩子失败不影响工具本身。 */
@@ -272,7 +272,9 @@ function makeTool(spec: {
 }): ToolDefinition {
   return {
     name: spec.name,
-    description: spec.description,
+    get description() {
+      return typeof spec.description === 'function' ? spec.description() : spec.description
+    },
     parameters: toJsonSchema(spec.parameters),
     output: {
       schema: OUTPUT_SCHEMA,
@@ -296,10 +298,15 @@ function makeTool(spec: {
   }
 }
 
+/** 解析“值或 getter”依赖；每次调用都读取最新值。 */
+function valueOf<T>(value: T | (() => T) | undefined): T | undefined {
+  return typeof value === 'function' ? (value as () => T)() : value
+}
+
 /** 描述单次删除的确认阈值。 */
 function describeThresholds(deps: ToolDeps): string {
-  const count = deps.confirmFileCount ?? 0
-  const bytes = deps.confirmBytes ?? 0
+  const count = valueOf(deps.confirmFileCount) ?? 0
+  const bytes = valueOf(deps.confirmBytes) ?? 0
   if (count <= 0 && bytes <= 0) return 'disabled'
   const parts: string[] = []
   if (count > 0) parts.push(`${count} entries`)
@@ -628,7 +635,7 @@ async function deleteMany(
         ok: false,
         text: '',
         error:
-          `batch delete of ${needing.length} item(s) was not approved (${outcome}); nothing was moved. ` +
+          `batch delete of ${listed.length} item(s) was not approved (${outcome}); nothing was moved. ` +
           'Ask the user how they want to proceed.',
       }
     }
@@ -651,7 +658,9 @@ async function deleteMany(
    * 所以这一步不再问任何人。
    */
   const moved: string[] = []
+  let movedBytes = 0
   const failed: Array<{ target: string; error: string }> = [...immediatelyRejected]
+  const immediatelyRejectedCount = immediatelyRejected.length
 
   /*
    * 理由先收进安全长度 —— 与 `deletePath` 同一个约束。
@@ -748,6 +757,22 @@ async function deleteMany(
       const changed = verifyExecutionTarget(ctx, plan.target, plan.description)
       if (changed !== undefined) return { ok: false, text: '', error: changed }
     }
+    /*
+     * 没有宿主 executionSnapshot 的调用（例如直接 createTools / CLI 适配）也需要
+     * 跨异步回收边界保护： recycler 返回后只允许移动仍是同一对象的条目。
+     */
+    const fallbackSnapshots = new Map<string, ReturnType<typeof captureTargetSnapshot>>()
+    for (const plan of plans) {
+      const snapshot = captureTargetSnapshot(plan.target, plan.description)
+      if (snapshot === undefined) {
+        return {
+          ok: false,
+          text: '',
+          error: `could not capture the identity of "${plan.target}" before recycle-bin fallback; nothing was moved.`,
+        }
+      }
+      fallbackSnapshots.set(plan.target, snapshot)
+    }
     const outcome = await recycle(plans.map((p) => p.target))
 
     /*
@@ -816,6 +841,15 @@ async function deleteMany(
     const remainingPlans = notAttempted
       ? plans
       : plans.filter((p) => failedPaths.has(p.target))
+
+    for (const plan of remainingPlans) {
+      const expected = fallbackSnapshots.get(plan.target)
+      if (expected === undefined) {
+        return { ok: false, text: '', error: `missing local identity snapshot for "${plan.target}"; refusing safe-zone fallback.` }
+      }
+      const changed = verifyTargetSnapshot(expected, plan.target, plan.description)
+      if (changed !== undefined) return { ok: false, text: '', error: changed }
+    }
 
     if (recycledFromSummary.length > 0 || unknownPlans.length > 0 || notAttempted) {
       const auditRecords: Array<Omit<AuditRecord, 'at'>> = recycledFromSummary.map((p) => ({
@@ -965,9 +999,10 @@ async function deleteMany(
             `${fallbackMoved} of ${plans.length} item(s) were moved into the safe zone instead.`,
         )
       }
-      if (failed.length > 0) {
-        lines.push('', `Still not handled (${failed.length}):`)
-        for (const item of failed.slice(0, 10)) lines.push(`  ${item.target} — ${item.error}`)
+      const fallbackFailures = failed.slice(immediatelyRejectedCount)
+      if (fallbackFailures.length > 0) {
+        lines.push('', `Still not handled (${fallbackFailures.length}):`)
+        for (const item of fallbackFailures.slice(0, 10)) lines.push(`  ${item.target} — ${item.error}`)
       }
       if (ctx.afterMove !== undefined) await ctx.afterMove()
       /*
@@ -1018,6 +1053,7 @@ async function deleteMany(
   for (const item of batch) {
     if (item.entry !== undefined) {
       moved.push(`${item.path}  →  id ${item.entry.id}`)
+      movedBytes += item.entry.bytes
       auditRecords.push({
         event: 'delete',
         target: item.path,
@@ -1043,7 +1079,7 @@ async function deleteMany(
    * 完整清单在 safe_zone_list 里，需要时再查。
    */
   const lines: string[] = [`Deleted ${moved.length} of ${paths.length} item(s) into the safe zone (${humanBytes(
-    plans.reduce((sum, p) => sum + p.description.bytes, 0),
+    movedBytes,
   )}).`]
   // 少量成功项时列出路径（方便用户核对）；多了就只给数量。
   if (moved.length <= 5) {
@@ -1062,6 +1098,8 @@ async function deleteMany(
 /** 创建全部工具。 */
 export function createTools(deps: ToolDeps): ToolDefinition[] {
   const now = deps.now ?? (() => Date.now())
+  /** 已消费的审批快照；同一执行对象不能重复授权第二次删除。 */
+  const consumedSnapshots = new WeakSet<DeleteExecutionSnapshot>()
 
   /** 上次真正跑清理的时间；`null` 表示本进程还没跑过。 */
   let lastPruneAt: number | null = null
@@ -1084,7 +1122,7 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
   const AUTO_PRUNE_INTERVAL_MS = 60 * 60 * 1000
 
   const pruneIfDue = async (): Promise<void> => {
-    if (deps.autoPrune === false) return
+    if (valueOf(deps.autoPrune) === false) return
     const at = now()
     if (lastPruneAt !== null && at - lastPruneAt < AUTO_PRUNE_INTERVAL_MS) return
     lastPruneAt = at
@@ -1107,7 +1145,7 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
 
   const safeDelete = makeTool({
     name: 'safe_delete',
-    description:
+    description: () =>
       // 工具描述在每次请求里都会发给模型，是最该精简的地方。
       // 原来这里把「batch 更省」「危险路径要审批」「先 preview」各说了两遍
       // （描述里一遍、参数描述里一遍），压掉重复不损失任何信息。
@@ -1120,7 +1158,7 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
        *
        * 现在按 deps 里的实际目的地生成描述。模型读到的是**这个部署**的行为。
        */
-      (normalizeDestination(deps.destination) === 'recycle-bin'
+      (normalizeDestination(valueOf(deps.destination)) === 'recycle-bin'
         ? 'Delete files/directories through DSH\'s sanctioned delete path. This deployment is configured to hand them to the system recycle bin, which keeps their original location — restore from the recycle bin itself; the safe zone does not track them. '
         : 'Move files/directories into the safe zone (restorable via safe_zone_restore). This is the ONLY sanctioned way to delete in DSH; raw shell deletes are blocked. ') +
       'Pass `paths` to delete several in one call — one approval covers the batch. ' +
@@ -1168,6 +1206,46 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
           error: 'missing approval snapshot for this safe_delete call; nothing was moved. Retry the call.',
         }
       }
+      if (executionSnapshot !== undefined && args.preview !== true) {
+        if (consumedSnapshots.has(executionSnapshot)) {
+          return {
+            ok: false,
+            text: '',
+            error: 'this approval snapshot was already consumed; each safe_delete execution requires a fresh snapshot.',
+          }
+        }
+        consumedSnapshots.add(executionSnapshot)
+        if (executionSnapshot.exclude !== undefined) {
+          executionSnapshot.exclude = Object.freeze([...executionSnapshot.exclude])
+        }
+      }
+
+      const currentRetentionDays = valueOf(deps.retentionDays) ?? 1
+      const currentConfirmFileCount = valueOf(deps.confirmFileCount) ?? 0
+      const currentConfirmBytes = valueOf(deps.confirmBytes) ?? 0
+      const currentCrossVolumeCopy = valueOf(deps.crossVolumeCopy) === true
+      const currentDestination = executionSnapshot?.destination ?? valueOf(deps.destination)
+
+      /*
+       * 审批后配置被 volatile 更新时，旧卡片的授权范围不再覆盖新配置。
+       * 在枚举/移动前拒绝，避免“批准时 2 GB、执行时 1 字节”仍复用旧批准。
+       */
+      if (executionSnapshot !== undefined && args.preview !== true) {
+        const changedConfig =
+          executionSnapshot.retentionDays !== currentRetentionDays ||
+          executionSnapshot.confirmFileCount !== currentConfirmFileCount ||
+          executionSnapshot.confirmBytes !== currentConfirmBytes ||
+          executionSnapshot.crossVolumeCopy !== currentCrossVolumeCopy
+        if (changedConfig) {
+          return {
+            ok: false,
+            text: '',
+            error:
+              'the approval configuration changed after the hook ran (retention/threshold/cross-volume); ' +
+              'nothing was moved. Retry the call so the new configuration can be approved.',
+          }
+        }
+      }
 
       /*
        * 模式形态（`root` + `match`/`olderThan`/`exclude`）到这里才枚举。
@@ -1182,9 +1260,35 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
       let effectiveSnapshot = executionSnapshot
       if (usesPatternForm) {
         const rootPath = path.resolve(args.root as string)
+        if (executionSnapshot?.pattern === true && executionSnapshot.root === undefined) {
+          return {
+            ok: false,
+            text: '',
+            error: 'the pattern approval snapshot is missing the root identity; refusing to enumerate without a fail-closed boundary.',
+          }
+        }
         if (executionSnapshot?.root !== undefined) {
           const rootChanged = verifyTargetIdentity(executionSnapshot.root, rootPath)
           if (rootChanged !== undefined) return { ok: false, text: '', error: rootChanged }
+        }
+        if (executionSnapshot !== undefined) {
+          const expectedMatch = executionSnapshot.match ?? ''
+          const expectedOlder = executionSnapshot.olderThan ?? ''
+          const actualMatch = typeof args.match === 'string' ? args.match.trim() : ''
+          const actualOlder = typeof args.olderThan === 'string' ? args.olderThan.trim() : ''
+          const expectedExclude = executionSnapshot.exclude ?? []
+          const actualExclude = Array.isArray(args.exclude)
+            ? args.exclude.filter((value): value is string => typeof value === 'string').map((value) => value.trim())
+            : []
+          const excludeChanged = expectedExclude.length !== actualExclude.length ||
+            expectedExclude.some((value, index) => value !== actualExclude[index])
+          if (expectedMatch !== actualMatch || expectedOlder !== actualOlder || excludeChanged) {
+            return {
+              ok: false,
+              text: '',
+              error: 'pattern selectors (match/olderThan/exclude) differ from the approved snapshot; refusing to enumerate a different deletion set.',
+            }
+          }
         }
         const matched = resolveMatchedTargets(args)
         if (matched.paths.length === 0) {
@@ -1229,15 +1333,15 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
       const deleteCtx = {
         stateDir: deps.stateDir,
         env: deps.env,
-        retentionDays: deps.retentionDays,
-        confirmFileCount: deps.confirmFileCount ?? 0,
-        confirmBytes: deps.confirmBytes ?? 0,
-        ...(deps.crossVolumeCopy === true ? { crossVolumeCopy: true } : {}),
+        retentionDays: currentRetentionDays,
+        confirmFileCount: currentConfirmFileCount,
+        confirmBytes: currentConfirmBytes,
+        ...(currentCrossVolumeCopy ? { crossVolumeCopy: true } : {}),
         /*
          * 目的地与批量回收站实现都从 deps 透传：
          * 前者决定走哪条路，后者让测试不必真的调 PowerShell。
          */
-        destination: effectiveSnapshot?.destination ?? deps.destination,
+        destination: currentDestination,
         ...(deps.recyclerMany === undefined ? {} : { recycler: deps.recyclerMany }),
         ...(deps.permanentDeleteRisk === undefined
           ? {}
@@ -1279,9 +1383,9 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
       if (resolvedPaths.length === 1) {
         const result = await deletePath({ ...base, path: resolvedPaths[0] as string }, deleteCtx)
         if (!result.ok) return { ok: false, text: '', error: result.error }
-        if (result.kind === 'preview') return { ok: true, text: describePreview(result, deps.retentionDays, normalizeDestination(deps.destination)) }
+        if (result.kind === 'preview') return { ok: true, text: describePreview(result, currentRetentionDays, normalizeDestination(currentDestination)) }
         if (result.kind === 'recycled') return { ok: true, text: describeRecycled(result) }
-        return { ok: true, text: describeMoved(result, deps.retentionDays) }
+        return { ok: true, text: describeMoved(result, currentRetentionDays) }
       }
 
       // 多路径：合并成一次审批，批量执行（索引只写一次），汇总结果。
@@ -1413,8 +1517,8 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
                 `entries: UNKNOWN — index corrupt (${corrupt})`,
                 'entries may still exist on disk under items/; nothing was deleted',
               ]),
-          `retention: ${deps.retentionDays}d (time-only, no capacity cap)`,
-          `auto prune: ${deps.autoPrune === false ? 'off (manual only)' : 'on'}`,
+          `retention: ${valueOf(deps.retentionDays) ?? 1}d (time-only, no capacity cap)`,
+          `auto prune: ${valueOf(deps.autoPrune) === false ? 'off (manual only)' : 'on'}`,
           /*
            * 清理现在跑在**独立进程**里，所以这里显示的是任务状态，
            * 而不是"下次工具调用时才会清理"。
@@ -1427,7 +1531,8 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
             : `cleanup: ${job.outcome}${job.outcome === 'running' ? ` (pid ${job.pid ?? '?'})` : ''}` +
               `${job.recycled > 0 ? `, recycled ${job.recycled}` : ''}` +
               `${job.skipped > 0 ? `, skipped ${job.skipped}` : ''}` +
-              `${job.lastError === undefined ? '' : `, last error: ${job.lastError}`}`,
+              `${job.lastError === undefined ? '' : `, last error: ${job.lastError}`}` +
+              `${job.blockedReason === undefined ? '' : `, blocked: ${job.blockedReason}`}`,
           // 清理去哪是用户最该知道的一点：进回收站（可还原）还是永久删。
           `prune to: ${canRecycle() ? 'system recycle bin (restorable)' : `NOT SUPPORTED on ${process.platform} — entries stay put`}`,
           `confirm over: ${describeThresholds(deps)}`,

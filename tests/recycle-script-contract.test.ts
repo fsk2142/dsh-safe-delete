@@ -31,22 +31,25 @@ describe('回收脚本的输出契约', () => {
     expect(script).not.toMatch(/Write-Output\s+"ERR:/)
   })
 
-  it('每个退出分支都输出 JSON', () => {
+  it('所有出口共用一个结果文件 JSON 协议', () => {
     /*
-     * ## 出口收敛成两处（2026-11-05 复审 A05）
+     * ## 旧 stdout 协议的历史（2026-11-05 复审 A05）
      *
      * 旧脚本有三个「失败」出口（rc≠0、aborted、正常复核）各自输出一遍 JSON，
      * 而且前两个出口把 `$present` **整批**记成失败 —— 部分完成时会谎报。
      *
-     * 现在 rc / aborted / 正常结束走**同一段逐条复核**，所以 JSON 输出只剩：
+     * 旧协议后来把 rc / aborted / 正常结束收敛到同一段逐条复核，留下：
      *   1. 空清单
      *   2. 全部不存在（`$present.Count -eq 0`，这里也带 `moved = @()`）
      *   3. 统一的逐条复核结果
      *
-     * 少于 3 处说明有分支还在输出纯文本。
+     * 当前协议不再使用这些 stdout 出口，而是统一写入结果文件。
      */
-    const convertCalls = script.match(/ConvertTo-Json/g) ?? []
-    expect(convertCalls.length, `只有 ${convertCalls.length} 处输出 JSON，应有至少 3 处`).toBeGreaterThanOrEqual(3)
+    // 结果不再走 stdout：三个出口都调用同一个写文件函数，避免大结果被 maxBuffer 截断。
+    const resultCalls = script.match(/Write-DsdResult/g) ?? []
+    expect(resultCalls.length, '函数定义加三个出口应出现四次').toBe(4)
+    expect(script.match(/ConvertTo-Json/g) ?? []).toHaveLength(1)
+    expect(script).toContain('[System.IO.File]::WriteAllText($resultPath')
   })
 
   it('reports per-path moves so a partial success is not reported as total failure', () => {
@@ -75,6 +78,6 @@ describe('回收脚本的输出契约', () => {
      * 空清单是正常情况，不是失败。这里单独断言，因为它是唯一一个
      * 「什么都不做」却可能被误报成失败的出口。
      */
-    expect(script).toMatch(/targets\.Count -eq 0[^}]*fail = 0/)
+    expect(script).toMatch(/targets\.Count -eq 0[^}]*Write-DsdResult 0 0 @\(\) @\(\)/)
   })
 })

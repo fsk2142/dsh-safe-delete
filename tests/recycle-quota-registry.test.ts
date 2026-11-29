@@ -24,7 +24,7 @@ import { detectQuotaRisk, resetQuotaCache } from '../src/recycle'
 const MB = 1024 * 1024
 
 describe('回收站配额的注册表读取', () => {
-  it('能读到本机的每卷上限（验证前缀与过滤都正确）', () => {
+  it.runIf(process.platform === 'win32')('能读到本机的每卷上限（验证前缀与过滤都正确）', () => {
     resetQuotaCache()
     /*
      * 用一个远大于任何合理上限的大小：如果配额读到了，一定命中风险；

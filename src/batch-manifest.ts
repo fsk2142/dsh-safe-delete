@@ -338,14 +338,16 @@ export function recoverBatch(stateDir: string, batchId: string): BatchRecovery {
    *   - `nonempty`：有内容 → 不能删；
    *   - `error`：读失败 → **不确定，一律保留**。
    *
-   * 另外：只要有任何一条恢复结果不是确定归宿（`recovery-failed` / `missing`），
-   * 也一律保留批次目录。内容可能还在里面，我们只是没能搬回去。
+   * 另外：只有 recovery-failed 表示内容可能仍留在批次里；
+   * `missing` 已确认两处都没有内容；若目录同时为空，可以回收批次目录。
    */
   const stagedState = readDirState(staged)
-  const allResolved = results.every((r) => r.outcome === 'moved-back' || r.outcome === 'left-in-place')
+  // missing 也是已对账的确定归宿：两处都没有内容，空批次目录可以回收。
+  // recovery-failed 则内容仍在 batches/，任何情况下都必须保留目录与索引。
+  const allReconciled = results.every((r) => r.outcome !== 'recovery-failed')
   let batchRemoved = false
 
-  if (stagedState.kind === 'empty' && allResolved) {
+  if (stagedState.kind === 'empty' && allReconciled) {
     try {
       rmSync(bDir, { recursive: true, force: true })
       batchRemoved = true

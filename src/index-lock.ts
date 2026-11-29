@@ -20,7 +20,7 @@
  * - **进程内**仍用 Promise 链（快，无系统调用）；
  * - **跨进程**用 `<stateDir>/index.lock`，`wx` 独占创建；
  * - 拿不到锁就短暂重试（几毫秒级退避），而不是无限等待；
- * - 持有者进程已死且锁过期 → 可接管（与 cleanup 锁同一套判据）。
+ * - 过期且持有者已死 → 明确失败并给人工恢复办法，**不自动接管**。
  *
  * 锁只在**读-改-写**期间持有，几毫秒；不做长任务持有。
  *
@@ -48,11 +48,35 @@ const ACQUIRE_TIMEOUT_MS = 10_000
 /** 每次重试的退避（毫秒）。 */
 const RETRY_MS = 5
 
+/** 释放锁的最大尝试次数与初始退避（毫秒）。 */
+const RELEASE_ATTEMPTS = 5
+const RELEASE_BACKOFF_MS = 10
+
 /** 锁文件内容。 */
 interface LockHolder {
   pid: number
   at: number
   token: string
+}
+
+/** job 已成功完成，但锁释放失败；调用方不得据此回滚已提交的数据。 */
+export class IndexLockReleaseError extends Error {
+  readonly code = 'INDEX_LOCK_RELEASE_AFTER_COMMIT'
+
+  constructor(file: string, cause: unknown) {
+    super(
+      `the index operation was committed but the index lock at ${file} could not be released: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}. ` +
+        'Do not roll back the committed data. Make sure no index writer is running, delete the lock file, and retry.',
+    )
+    this.name = 'IndexLockReleaseError'
+  }
+}
+
+/** 判断错误是否表示“已提交但锁未释放”。 */
+export function isIndexLockReleaseError(error: unknown): error is IndexLockReleaseError {
+  return error instanceof IndexLockReleaseError ||
+    (error !== null && typeof error === 'object' && (error as { code?: unknown }).code === 'INDEX_LOCK_RELEASE_AFTER_COMMIT')
 }
 
 /**
@@ -131,7 +155,7 @@ function tryOnce(stateDir: string, token: string, onStale?: (reason: string) => 
     }
   }
 
-  // 到这里说明锁已存在 —— 判断能否接管。
+  // 到这里说明锁已存在 —— 只诊断陈旧锁，不接管。
   const holder = readHolder(stateDir)
   if (holder === null) {
     /*
@@ -198,13 +222,25 @@ function tryOnce(stateDir: string, token: string, onStale?: (reason: string) => 
  * @param token 拿锁时用的 token。
  */
 function release(stateDir: string, token: string): void {
-  const holder = readHolder(stateDir)
-  if (holder === null || holder.token !== token) return
-  try {
-    rmSync(join(stateDir, LOCK_FILE), { force: true })
-  } catch {
-    /* 释放失败不影响正确性：锁会因过期被接管 */
+  const file = join(stateDir, LOCK_FILE)
+  let lastError: unknown
+  for (let attempt = 0; attempt < RELEASE_ATTEMPTS; attempt += 1) {
+    // EBUSY/EPERM 期间锁可能已被删除并由另一个 owner 重建；每次删除前重校验。
+    const holder = readHolder(stateDir)
+    if (holder === null || holder.token !== token) return
+    try {
+      rmSync(file, { force: true })
+      return
+    } catch (error) {
+      lastError = error
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EBUSY' && code !== 'EPERM') break
+      if (attempt + 1 < RELEASE_ATTEMPTS) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RELEASE_BACKOFF_MS * 2 ** attempt)
+      }
+    }
   }
+  throw new IndexLockReleaseError(file, lastError)
 }
 
 /**
@@ -250,11 +286,21 @@ export async function withIndexLock<T>(stateDir: string, job: () => Promise<T>):
     await new Promise((r) => setTimeout(r, RETRY_MS))
   }
 
+  let result: T
   try {
-    return await job()
-  } finally {
-    release(stateDir, token)
+    result = await job()
+  } catch (error) {
+    try {
+      release(stateDir, token)
+    } catch {
+      /* 原始 job 失败是主因；提交未成功，调用方仍可安全回滚。 */
+    }
+    throw error
   }
+
+  // job 成功后释放失败必须与 job 失败区分，避免调用方误回滚已提交内容。
+  release(stateDir, token)
+  return result
 }
 
 /** 供诊断：当前锁的持有者。 */

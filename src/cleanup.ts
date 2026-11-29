@@ -50,6 +50,8 @@ export interface CleanupJobState {
   skipped: number
   /** 最近一次错误信息。 */
   lastError?: string
+  /** 本轮被可恢复性闸门拦下的原因；内容已由审计层脱敏。 */
+  blockedReason?: string
 }
 
 /** 请求文件名。 */

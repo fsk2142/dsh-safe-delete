@@ -131,20 +131,16 @@ describe('SD-22: the size threshold accepts 0 or at least 1 MB', () => {
     const React = await import('react')
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
-    const mod = (await import('../src/client/index')) as unknown as {
-      __setRemoteForTest: (r: unknown) => void
-      SafeZoneSettings: unknown
-    }
+    const { SafeZoneSettings } = await import('../src/client/index')
 
     const { remote, calls } = fakeRemote(initial)
-    mod.__setRemoteForTest(remote)
 
     const container = document.getElementById('root')
     if (container === null) throw new Error('no root')
     const root = createRoot(container)
 
     await act(async () => {
-      root.render(React.createElement(mod.SafeZoneSettings as never))
+      root.render(React.createElement(SafeZoneSettings as never, { dependencies: { remote: remote as never } }))
     })
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300))
@@ -169,24 +165,52 @@ describe('SD-22: the size threshold accepts 0 or at least 1 MB', () => {
   }
 
   it('rejects 0.5 MB', async () => {
-    /*
-     * 核心：0.5 MB 不合法 —— 契约是"0 或至少 1 MB"。
-     *
-     * 判定方式：输入 0.5 后点保存，宿主**不该**收到 confirmBytes 的写入。
-     */
     const { act, calls, input, unit, container } = await mount({ confirmBytes: 2 * GB })
-
     await changeValue(act, unit, 'MB')
-    await changeValue(act, input, '0.5')
-    const save = saveButton(container)
+    const { unstable_batchedUpdates } = await import('react-dom')
+    const inputSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set
     await act(async () => {
-      save.click()
-      await new Promise((r) => setTimeout(r, 60))
+      unstable_batchedUpdates(() => {
+        inputSetter?.call(input, '0.5')
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        saveButton(container).click()
+      })
     })
 
     expect(calls, '0.5 MB 不合法，保存按钮不应调用 mutate').toHaveLength(0)
     const setOps = calls.flatMap((c) => c.ops).filter((o) => o.path[0] === 'confirmBytes')
     expect(setOps, '非法阈值不能写入 confirmBytes').toHaveLength(0)
+    expect(container.textContent, '应显示独立的字节下限错误').toContain('至少 1 MB')
+  })
+
+  it.each([
+    { field: 'retentionDays', value: '0', message: '填一个不小于下限的数字', absent: ['填一个不大于上限的数字', '填 0 或至少 1 MB'], bytes: false },
+    { field: 'retentionDays', value: '366', message: '填一个不大于上限的数字', absent: ['填一个不小于下限的数字', '填 0 或至少 1 MB'], bytes: false },
+    { field: 'confirmBytes', value: '0.5', message: '填 0 或至少 1 MB', absent: ['填一个不小于下限的数字', '填一个不大于上限的数字'], bytes: true },
+  ])('shows a distinct error for $field=$value without mutating', async ({ field, value, message, absent, bytes }) => {
+    const { act, calls, input, unit, container } = await mount({
+      retentionDays: 1,
+      confirmFileCount: 5000,
+      confirmBytes: 2 * GB,
+    })
+    const target = field === 'retentionDays'
+      ? document.querySelector<HTMLInputElement>('#dsd-retentionDays')!
+      : input
+    if (bytes) await changeValue(act, unit, 'MB')
+    const { unstable_batchedUpdates } = await import('react-dom')
+    const targetSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), 'value')?.set
+    await act(async () => {
+      unstable_batchedUpdates(() => {
+        targetSetter?.call(target, value)
+        target.dispatchEvent(new Event('input', { bubbles: true }))
+        saveButton(container).click()
+      })
+    })
+
+    expect(calls, '非法输入不得调用 mutate').toHaveLength(0)
+    expect(container.textContent).toContain(message)
+    for (const other of absent) expect(container.textContent).not.toContain(other)
+    expect(container.textContent).toContain('有字段不合法，没有保存')
   })
 
   it('accepts exactly 1 MB', async () => {
