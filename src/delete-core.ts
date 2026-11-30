@@ -17,7 +17,16 @@ import { lstatSync, statfsSync, statSync } from 'node:fs'
 import path from 'node:path'
 
 import { appendAudit } from './audit'
-import { classifyPath, normalize as normalizeForCompare, requiresApproval, type ClassifyEnv } from './classify'
+import {
+  classifyPath,
+  isWindowsDeviceNamespace,
+  normalize as normalizeForCompare,
+  requiresApproval,
+  resolveExistingRealpathSync,
+  resolveParentRealpathSync,
+  strictestClassification,
+  type ClassifyEnv,
+} from './classify'
 import { describeTarget, measureTreeBounded } from './describe'
 import { moveToSafeZone } from './store'
 import {
@@ -312,9 +321,15 @@ export function isInsideStateDir(target: string, stateDir: string): boolean {
 export function decideGate(
   target: string,
   description: TargetDescription,
-  ctx: Pick<DeleteContext, 'env' | 'confirmFileCount' | 'confirmBytes'>,
+  ctx: Pick<DeleteContext, 'env' | 'confirmFileCount' | 'confirmBytes'> & {
+    realpathSync?: (p: string) => string
+  },
 ): GateDecision {
-  const classification = classifyPath(target, ctx.env)
+  const realParentTarget = resolveParentRealpathSync(target, ctx.realpathSync)
+  const classification =
+    realParentTarget === undefined
+      ? 'protected'
+      : strictestClassification(classifyPath(target, ctx.env), classifyPath(realParentTarget, ctx.env))
   const reasons: string[] = []
 
   if (requiresApproval(classification)) reasons.push(`it is a ${classification} path`)
@@ -603,7 +618,7 @@ export async function deletePath(request: DeleteRequest, ctx: DeleteContext): Pr
     const text = risks.length === 0 ? base : `${base}\n\nSpace warning:\n- ${risks.join('\n- ')}`
     const outcome = await approveGate(ctx, text)
     if (outcome !== 'allowed-once') {
-      return { ok: false, target, error: approvalFailureText(outcome, target) }
+      return { ok: false, target, error: approvalFailureText(outcome, target, ctx.executionSnapshot !== undefined) }
     }
   }
 
@@ -1033,9 +1048,33 @@ export function describeRecycled(
  * @param stateDir 安全区根目录。
  * @returns 拒绝原因；可以删时返回 `undefined`。
  */
-export function hardRefusal(target: string, stateDir: string): string | undefined {
-  if (isDriveRoot(target)) return `refusing to trash a filesystem root "${target}"`
-  if (isInsideStateDir(target, stateDir) || isInsideStateDir(stateDir, target)) {
+export function hardRefusal(
+  target: string,
+  stateDir: string,
+  realpathFn?: (p: string) => string,
+): string | undefined {
+  if (isWindowsDeviceNamespace(target)) {
+    return `refusing to delete "${target}": Windows device/volume namespace paths cannot be verified safely`
+  }
+  const realParentTarget = resolveParentRealpathSync(target, realpathFn)
+  if (realParentTarget === undefined) {
+    return `refusing to delete "${target}": parent path could not be resolved safely`
+  }
+  const realStateDir = resolveExistingRealpathSync(stateDir, realpathFn)
+  if (realStateDir === undefined) {
+    return `refusing to delete "${target}": safe zone state directory could not be resolved safely`
+  }
+  if (isDriveRoot(target) || isDriveRoot(realParentTarget)) {
+    return `refusing to trash a filesystem root "${target}"`
+  }
+  if (
+    isInsideStateDir(target, stateDir) ||
+    isInsideStateDir(stateDir, target) ||
+    isInsideStateDir(realParentTarget, stateDir) ||
+    isInsideStateDir(stateDir, realParentTarget) ||
+    isInsideStateDir(realParentTarget, realStateDir) ||
+    isInsideStateDir(realStateDir, realParentTarget)
+  ) {
     return `refusing to delete "${target}": it is the safe zone's own state directory`
   }
   return undefined

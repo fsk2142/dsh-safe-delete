@@ -201,6 +201,18 @@ function emptySubscribe(): () => void {
   return () => {}
 }
 
+/** 解包宿主可能返回的 volatile 句柄（如 { get: () => value }）。 */
+function unwrapVolatile(value: unknown): unknown {
+  if (value !== null && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function') {
+    try {
+      return (value as { get: () => unknown }).get()
+    } catch {
+      return undefined
+    }
+  }
+  return value
+}
+
 /** 合并外部快照时只覆盖宿主字段，本地草稿和显示单位继续归用户所有。 */
 function mergeExternalSnapshot(
   previous: Record<string, unknown>,
@@ -208,7 +220,20 @@ function mergeExternalSnapshot(
 ): Record<string, unknown> {
   const merged = { ...next }
   for (const [key, value] of Object.entries(previous)) {
-    if (key.endsWith('.draft') || key.endsWith('.unit')) merged[key] = value
+    if (key.endsWith('.draft') || key.endsWith('.unit')) {
+      merged[key] = value
+      if (key.endsWith('.draft')) {
+        const base = key.slice(0, -'.draft'.length)
+        const isBytesField = FIELDS.some((spec) => spec.key === base && spec.kind === 'bytes')
+        const unitKey = `${base}.unit`
+        if (isBytesField && previous[unitKey] === undefined && merged[unitKey] === undefined) {
+          const prevRaw = unwrapVolatile(previous[base])
+          if (typeof prevRaw === 'number' && Number.isFinite(prevRaw)) {
+            merged[unitKey] = toBytesInput(prevRaw).unit
+          }
+        }
+      }
+    }
   }
   return merged
 }
@@ -501,6 +526,11 @@ export function SafeZoneSettings({
     if (form === undefined) return
     if (formSnapshot.status === 'loading') {
       setStatus('loading')
+      return
+    }
+    if (formSnapshot.status === 'unavailable') {
+      setStatus('error')
+      setMessage(t('hostRejected'))
       return
     }
     setStatus('ready')
@@ -932,7 +962,7 @@ export function SafeZoneSettings({
           const confirmed =
             wroteSomething &&
             Object.entries(payload).every(([key, expected]) => {
-              const actual = view.value[key]
+              const actual = unwrapVolatile(view.value[key])
               return typeof actual === 'number' && typeof expected === 'number'
                 ? actual === expected
                 : actual === expected
@@ -1232,7 +1262,7 @@ export function SafeZoneSettings({
    * 的注释：放进 FIELDS 会把 `querySelector('button')` 指到错的位置）。
    */
   const renderChoiceField = (spec: FieldSpec) => {
-    const chosenValue = String(values[spec.key] ?? '')
+    const chosenValue = String(unwrapVolatile(values[spec.key]) ?? '')
     const selected = spec.options?.some((o) => o.value === chosenValue)
       ? chosenValue
       : (spec.options?.[0]?.value ?? '')

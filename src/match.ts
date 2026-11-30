@@ -145,7 +145,13 @@ export function matchInTree(opts: MatchOptions): MatchResult {
   const now = opts.now ?? Date.now()
   const cutoff = opts.olderThanMs === undefined ? undefined : now - opts.olderThanMs
 
-  const includeRe = opts.pattern === undefined || opts.pattern === '' ? null : globToRegExp(opts.pattern)
+  const includePattern =
+    opts.pattern === undefined || opts.pattern === ''
+      ? ''
+      : process.platform === 'win32'
+        ? opts.pattern.replace(/\\/g, '/')
+        : opts.pattern
+  const includeRe = includePattern === '' ? null : globToRegExp(includePattern)
   const excludeRes = (opts.exclude ?? []).map((pattern) => {
     const directoryOnly = /[\\/]$/.test(pattern)
     const normalized = pattern.replace(/\\/g, '/').replace(/\/+$/, '')

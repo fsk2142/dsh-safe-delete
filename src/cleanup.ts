@@ -169,6 +169,7 @@ function tryAcquireLock(
    */
   let staleLockReason: string | undefined
   try {
+    mkdirSync(stateDir, { recursive: true })
     // `wx` 是原子的：文件已存在就失败。
     writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: 'wx' })
     return true
@@ -478,19 +479,22 @@ export async function requestCleanup(opts: RequestCleanupOptions): Promise<{ sta
   let spawnFailed: string | undefined
   child.on('error', (error: Error) => {
     spawnFailed = error.message
-    // 派发失败必须把锁还回去，否则后续清理永远被挡住。
-    releaseLock(stateDir, ownerToken)
-    writeCleanupJob(stateDir, {
-      requestId,
-      pid: null,
-      requestedAt: Date.now(),
-      startedAt: Date.now(),
-      finishedAt: Date.now(),
-      outcome: 'failed',
-      recycled: 0,
-      skipped: 0,
-      lastError: `failed to spawn cleanup worker: ${error.message}`,
-    })
+    // 先落盘失败状态，再在 finally 里确保释放锁，避免 writeCleanupJob 抛错时锁泄露。
+    try {
+      writeCleanupJob(stateDir, {
+        requestId,
+        pid: null,
+        requestedAt: Date.now(),
+        startedAt: Date.now(),
+        finishedAt: Date.now(),
+        outcome: 'failed',
+        recycled: 0,
+        skipped: 0,
+        lastError: `failed to spawn cleanup worker: ${error.message}`,
+      })
+    } finally {
+      releaseLock(stateDir, ownerToken)
+    }
   })
 
   /*
@@ -530,46 +534,36 @@ export async function requestCleanup(opts: RequestCleanupOptions): Promise<{ sta
      * 释放锁并把状态标为 failed —— 否则它会永远停在 `running`，
      * 而陈旧锁接管又被活着的父 pid 挡住。
      */
-    releaseLock(stateDir, ownerToken)
-    /*
-     * 只在状态仍是本次请求的 `running` 时才覆盖 ——
-     * 避免踩掉一个已经开始的新请求。
-     */
     /*
      * ## 不再要求状态是 `running`（2026-11-02 定版验收 RV-07）
      *
-     * 父进程已不再写 `running` —— 状态由 worker 独占。于是 worker 在
-     * **写 running 之前**就崩溃（入口缺失、绑定前失败）时，状态还停在
-     * 上一次请求的内容，旧的 `current.outcome === 'running'` 条件永远
-     * 不成立，**没人**把这次失败记下来。
-     *
-     * 实测：`worker-exit-sd08` 的"worker 加载失败"用例等 20 秒后仍是
-     * `pending`，界面会一直以为"还在排队"。
-     *
-     * 现在只按 `requestId` 归属判断：只要状态属于**本次请求**（无论它
-     * 现在是 pending 还是 running），非零退出就把整次请求标为 failed。
-     * 这不会踩掉新请求 —— 新请求有不同的 requestId。
+     * 父进程已不再写 `running`，旧的 `current.outcome === 'running'` 条件在
+     * worker 写 running 前崩溃时不会成立；按 `requestId` 归属判断即可避免踩掉新请求。
      */
-    const current = readCleanupJob(stateDir)
-    const belongsToThisRun =
-      current !== null &&
-      current.requestId === requestId &&
-      current.outcome !== 'completed' &&
-      current.outcome !== 'failed'
-    if (belongsToThisRun) {
-      writeCleanupJob(stateDir, {
-        requestId,
-        pid: child.pid ?? null,
-        requestedAt: current.requestedAt,
-        startedAt: current.startedAt ?? Date.now(),
-        finishedAt: Date.now(),
-        outcome: 'failed',
-        recycled: 0,
-        skipped: 0,
-        lastError:
-          `cleanup worker exited before finishing (code ${code ?? 'null'}, signal ${signal ?? 'none'}). ` +
-          'The lock has been released so the next run can start.',
-      })
+    try {
+      const current = readCleanupJob(stateDir)
+      const belongsToThisRun =
+        current !== null &&
+        current.requestId === requestId &&
+        current.outcome !== 'completed' &&
+        current.outcome !== 'failed'
+      if (belongsToThisRun) {
+        writeCleanupJob(stateDir, {
+          requestId,
+          pid: child.pid ?? null,
+          requestedAt: current.requestedAt,
+          startedAt: current.startedAt ?? Date.now(),
+          finishedAt: Date.now(),
+          outcome: 'failed',
+          recycled: 0,
+          skipped: 0,
+          lastError:
+            `cleanup worker exited before finishing (code ${code ?? 'null'}, signal ${signal ?? 'none'}). ` +
+            'The lock has been released so the next run can start.',
+        })
+      }
+    } finally {
+      releaseLock(stateDir, ownerToken)
     }
   })
   child.unref()

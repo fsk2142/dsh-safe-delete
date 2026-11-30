@@ -102,12 +102,273 @@ const DELETE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
  * 去掉命令前的环境赋值与 `env` 启动器。
  * 只识别词法上完整的赋值 token；赋值右侧的引号、空格与转义保持原样。
  */
+/**
+ * 解码 ANSI-C `$'...'` 的转义序列。
+ *
+ * ## 为什么必须真解码（2026-11-30 red-team）
+ *
+ * 只处理 `\n`/`\t`，其余转义原样保留，于是 `$'r\x6d -rf /tmp/x'` 解出来是
+ * 字面量 `r\x6d -rf ...` —— 识别不出 `rm`，命令降级成 `unverifiable`，
+ * `never` 策略下直接放行，而 bash 实际执行的是 `rm -rf`。
+ *
+ * @param raw 引号内的原始内容。
+ * @returns 解码后的文本。
+ */
+function decodeAnsiC(raw: string): string {
+  let out = ''
+  let i = 0
+  while (i < raw.length) {
+    const ch = raw[i] as string
+    if (ch !== '\\') {
+      out += ch
+      i += 1
+      continue
+    }
+    const next = raw[i + 1]
+    if (next === undefined) {
+      out += '\\'
+      break
+    }
+    i += 2
+    switch (next) {
+      case 'a': out += '\u0007'; break
+      case 'b': out += '\b'; break
+      case 'e':
+      case 'E': out += '\u001b'; break
+      case 'f': out += '\f'; break
+      case 'n': out += '\n'; break
+      case 'r': out += '\r'; break
+      case 't': out += '\t'; break
+      case 'v': out += '\v'; break
+      case '\\': out += '\\'; break
+      case "'": out += "'"; break
+      case '"': out += '"'; break
+      case '?': out += '?'; break
+      case 'x': {
+        const match = /^[0-9A-Fa-f]{1,2}/.exec(raw.slice(i))
+        if (match === null) {
+          out += 'x'
+          break
+        }
+        out += String.fromCharCode(Number.parseInt(match[0], 16))
+        i += match[0].length
+        break
+      }
+      case 'u':
+      case 'U': {
+        const width = next === 'u' ? 4 : 8
+        const match = new RegExp(`^[0-9A-Fa-f]{1,${width}}`).exec(raw.slice(i))
+        if (match === null) {
+          out += next
+          break
+        }
+        out += String.fromCodePoint(Number.parseInt(match[0], 16))
+        i += match[0].length
+        break
+      }
+      case 'c': {
+        const control = raw[i]
+        if (control !== undefined) {
+          out += String.fromCharCode(control.toUpperCase().charCodeAt(0) ^ 0x40)
+          i += 1
+        }
+        break
+      }
+      default: {
+        if (/[0-7]/.test(next)) {
+          const rest = /^[0-7]{0,2}/.exec(raw.slice(i))?.[0] ?? ''
+          out += String.fromCharCode(Number.parseInt(`${next}${rest}`, 8) & 0xff)
+          i += rest.length
+          break
+        }
+        // 未知转义：bash 保留双字符语义，这里退化为去掉反斜杠。
+        out += next
+      }
+    }
+  }
+  return out
+}
+
+/** 读取从 start 开始的一个完整 shell 词（支持单引号、双引号、ANSI-C $'...' 与反斜杠转义）。 */
+function readShellWord(text: string, start: number): { start: number; end: number; raw: string; unquoted: string } | null {
+  let i = start
+  while (i < text.length && /\s/.test(text[i] as string)) i += 1
+  if (i >= text.length) return null
+  const wordStart = i
+  /*
+   * ## 未加引号的 Windows 路径不能按 POSIX 反斜杠转义处理（2026-11-30 red-team）
+   *
+   * `C:\tools\env.exe -S 'rm -rf /tmp/x'` 里 `\t` 会被解成 `t`，词变成
+   * `C:toolsenv.exe`，`env` 就认不出来了 → `unverifiable` → `never` 下放行。
+   * 只要这个词以盘符、`.\`/`..\` 或 UNC 双反斜杠开头，就按字面量处理反斜杠。
+   */
+  const windowsPathWord = /^(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|\\\\)/.test(text.slice(wordStart, wordStart + 260))
+  let unquoted = ''
+  while (i < text.length) {
+    const ch = text[i] as string
+    if (/\s/.test(ch)) break
+    if (ch === '$' && text[i + 1] === "'") {
+      i += 2
+      let content = ''
+      while (i < text.length && text[i] !== "'") {
+        if (text[i] === '\\' && i + 1 < text.length) {
+          content += text[i] as string
+          content += text[i + 1] as string
+          i += 2
+          continue
+        }
+        content += text[i] as string
+        i += 1
+      }
+      if (text[i] === "'") i += 1
+      unquoted += decodeAnsiC(content)
+      continue
+    }
+    if (ch === "'") {
+      i += 1
+      while (i < text.length && text[i] !== "'") {
+        unquoted += text[i] as string
+        i += 1
+      }
+      if (text[i] === "'") i += 1
+      continue
+    }
+    if (ch === '"') {
+      i += 1
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === '\\' && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === '\\' || text[i + 1] === '$' || text[i + 1] === '`')) {
+          unquoted += text[i + 1] as string
+          i += 2
+          continue
+        }
+        unquoted += text[i] as string
+        i += 1
+      }
+      if (text[i] === '"') i += 1
+      continue
+    }
+    if (ch === '\\' && i + 1 < text.length && !windowsPathWord) {
+      unquoted += text[i + 1] as string
+      i += 2
+      continue
+    }
+    unquoted += ch
+    i += 1
+  }
+  return { start: wordStart, end: i, raw: text.slice(wordStart, i), unquoted }
+}
+
+/**
+ * 词法级解析 `env` 调用（支持带空格的引号路径、引号选项、GNU 长参缩写与任意前置选项）。
+ *
+ * - 命中 `-S` / 合并短参含 `S` / GNU `--split-string` 任意前缀（`--s`、`--sp`、`--spl`…）时，
+ *   返回 `{ kind: 'split-string', payload }`，交给 `unwrapExecutedCommand` 递归解析；
+ * - 否则返回 `{ kind: 'stripped', rest }`，供 `stripLeadingEnvironment` 剥离 `env` 前缀。
+ */
+function parseEnvInvocation(
+  command: string,
+): { kind: 'split-string'; payload: string } | { kind: 'stripped'; rest: string } | null {
+  const first = readShellWord(command, 0)
+  if (first === null) return null
+  const base = (first.unquoted.split(/[\\/]/).pop() ?? first.unquoted)
+    .toLowerCase()
+    .replace(/\.(?:exe|com|cmd|bat)$/, '')
+  if (base !== 'env') return null
+
+  let cursor = first.end
+  while (cursor < command.length) {
+    const w = readShellWord(command, cursor)
+    if (w === null) return { kind: 'stripped', rest: '' }
+    const u = w.unquoted
+    if (u === '--') {
+      return { kind: 'stripped', rest: command.slice(w.end).trimStart() }
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(u)) {
+      cursor = w.end
+      continue
+    }
+    // GNU 长参 --split-string 的任意唯一前缀（--s / --sp / --spl / ... / --split-string），支持 = 或独立参数。
+    const longSplit =
+      /^--s(?:p(?:l(?:i(?:t(?:-s(?:t(?:r(?:i(?:n(?:g)?)?)?)?)?)?)?)?)?)?(?:=([\s\S]*))?$/i.exec(u)
+    if (longSplit !== null) {
+      if (longSplit[1] !== undefined) {
+        const tail = command.slice(w.end).trim()
+        const payload = stripOuterQuotes(longSplit[1].trim())
+        return { kind: 'split-string', payload: tail === '' ? payload : `${payload} ${tail}` }
+      }
+      const next = readShellWord(command, w.end)
+      if (next === null) return { kind: 'split-string', payload: '' }
+      const tail = command.slice(next.end).trim()
+      return { kind: 'split-string', payload: tail === '' ? next.unquoted : `${next.unquoted} ${tail}` }
+    }
+    // 短选项簇（排除 -- 开头）：扫描至遇到 S 或带参数的 u/C/a。
+    if (u.startsWith('-') && !u.startsWith('--') && u.length > 1) {
+      let consumedNextArg = false
+      for (let idx = 1; idx < u.length; idx += 1) {
+        const flag = u[idx] as string
+        if (flag === 'S') {
+          const attached = u.slice(idx + 1)
+          if (attached !== '') {
+            const tail = command.slice(w.end).trim()
+            return { kind: 'split-string', payload: tail === '' ? attached : `${attached} ${tail}` }
+          }
+          const next = readShellWord(command, w.end)
+          if (next === null) return { kind: 'split-string', payload: '' }
+          const tail = command.slice(next.end).trim()
+          return { kind: 'split-string', payload: tail === '' ? next.unquoted : `${next.unquoted} ${tail}` }
+        }
+        if (flag === 'u' || flag === 'C' || flag === 'a') {
+          if (idx + 1 < u.length) {
+            // 参数紧贴在选项后（如 -uFOO），本 token 扫描结束。
+          } else {
+            const arg = readShellWord(command, w.end)
+            cursor = arg === null ? command.length : arg.end
+            consumedNextArg = true
+          }
+          break
+        }
+      }
+      if (!consumedNextArg) cursor = w.end
+      continue
+    }
+    // 其它长选项（如 --debug / --default-signal / --ignore-environment / --unset VAR / --chdir DIR 等）。
+    if (u.startsWith('--')) {
+      if (/^--(?:unset|chdir|argv0)$/i.test(u)) {
+        const arg = readShellWord(command, w.end)
+        cursor = arg === null ? command.length : arg.end
+      } else {
+        cursor = w.end
+      }
+      continue
+    }
+    // 遇到真正的目标命令。
+    return { kind: 'stripped', rest: command.slice(w.start).trimStart() }
+  }
+  return { kind: 'stripped', rest: '' }
+}
+
 function stripLeadingEnvironment(command: string): string {
   let rest = command.trimStart()
-  rest = rest.replace(/^env(?:\s+|$)/i, '')
-  while (rest !== '') {
+  for (let pass = 0; pass < 16 && rest !== ''; pass += 1) {
+    const before = rest
+    const envParsed = parseEnvInvocation(rest)
+    if (envParsed !== null) {
+      if (envParsed.kind === 'split-string') break
+      rest = envParsed.rest
+    }
+    // command [-p] [--] cmd（排除只读查询 command -v / command -V）
+    if (/^command\s+/i.test(rest) && !/^command\s+-[a-zA-Z]*[vV]\b/i.test(rest)) {
+      rest = rest.replace(/^command\s+(?:(?:-p|--)\s+)*/i, '').trimStart()
+    }
+    // builtin [--] cmd
+    if (/^builtin\s+/i.test(rest)) {
+      rest = rest.replace(/^builtin\s+(?:--\s+)*/i, '').trimStart()
+    }
     const name = /^[A-Za-z_][A-Za-z0-9_]*=/.exec(rest)
-    if (name === null) break
+    if (name === null) {
+      if (rest === before) break
+      continue
+    }
 
     let i = name[0].length
     let quote: "'" | '"' | null = null
@@ -170,6 +431,12 @@ function stripLeadingEnvironment(command: string): string {
 function unwrapExecutedCommand(command: string): string | null {
   const trimmed = stripLeadingEnvironment(command)
 
+  // env -S / --split-string 及其等价写法：由词法级 parseEnvInvocation 统一解包 payload。
+  const envParsed = parseEnvInvocation(trimmed)
+  if (envParsed?.kind === 'split-string') {
+    return stripOuterQuotes(envParsed.payload.trim())
+  }
+
   // PowerShell / POSIX 的表达式求值：直接取第一个引号段的全部内容。
   const expression = /^(?:invoke-expression|iex|eval)\s+([\s\S]+)$/i.exec(trimmed)
   if (expression !== null) {
@@ -213,9 +480,12 @@ function unwrapExecutedCommand(command: string): string | null {
  * 去掉最外层的一对引号（`"…"`、`'…'`）。
  */
 function stripOuterQuotes(text: string): string {
+  if (text.startsWith("$'") && text.endsWith("'") && text.length >= 3) {
+    return text.slice(2, -1)
+  }
   const first = text[0]
   const last = text[text.length - 1]
-  if ((first === '"' || first === "'") && first === last) {
+  if ((first === '"' || first === "'") && first === last && text.length >= 2) {
     return text.slice(1, -1)
   }
   return text
@@ -297,6 +567,13 @@ function stripComments(command: string): string {
       }
       if (ch === quote) quote = null
       i += 1
+      continue
+    }
+
+    // 引号外：反斜杠转义下一个字符（避免 \' 或 \" 伪造引号区间）。
+    if (ch === '\\' && i + 1 < command.length) {
+      out += ch + (command[i + 1] as string)
+      i += 2
       continue
     }
 
@@ -1037,9 +1314,22 @@ function singleQuoteMask(text: string): boolean[] {
       continue
     }
     if (inDouble) {
+      if (ch === '\\' && i + 1 < text.length) {
+        mask[i] = false
+        mask[i + 1] = false
+        i += 1
+        continue
+      }
       // 双引号区内：单引号是普通字符，不开启单引号区间。
       if (ch === '"') inDouble = false
       mask[i] = false
+      continue
+    }
+
+    if (ch === '\\' && i + 1 < text.length) {
+      mask[i] = false
+      mask[i + 1] = false
+      i += 1
       continue
     }
 
@@ -1078,8 +1368,18 @@ function splitOutsideQuotes(text: string): string[] {
     const ch = text[i] ?? ''
 
     if (quote !== null) {
+      if (quote === '"' && ch === '\\' && i + 1 < text.length) {
+        current += ch + (text[i + 1] ?? '')
+        i += 1
+        continue
+      }
       current += ch
       if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      current += ch + (text[i + 1] ?? '')
+      i += 1
       continue
     }
     if (ch === '"' || ch === "'") {
@@ -1552,7 +1852,7 @@ function provenHarmless(segment: string, depth = 0): boolean {
   const commandTokens = tokenize(text)
   if (
     commandTokens.some((token) => /^-(?:exec|execdir|ok|okdir)(?:=|$)/i.test(token)) &&
-    (commandTokens[0]?.toLowerCase().endsWith('find') ?? false)
+    baseVerbOf(commandTokens[0] ?? '') === 'find'
   ) {
     return false
   }
@@ -1589,6 +1889,9 @@ function provenHarmless(segment: string, depth = 0): boolean {
    * 所以 `m.delete(k); fs.rmSync(x)` 不会到这里。
    */
   if (containerOnly) return true
+  if (/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*new\s+(?:Map|Set|WeakMap|WeakSet)\s*\(\s*\)\s*;?$/.test(text.trim())) {
+    return true
+  }
 
   // 段内任何删除构造都直接否决。
   if (containsDeleteCommand(text)) return false
@@ -1623,13 +1926,23 @@ function provenHarmless(segment: string, depth = 0): boolean {
    * 而 `rsync --delete` 会删目标端多余文件（参数级标记已挡住那种）。
    */
   if (/^delete\s+[\w$.]+\s*(\[[^\]]*\])?$/.test(text)) return true
-  if (/^rsync\b/i.test(text) && !/--(?:del|delete)/i.test(text)) return true
 
   /*
-   * 命令替换里的内容会被执行 —— 递归证明。
+   * 命令替换里的内容会被执行 —— 递归证明（必须在 rsync 放行之前）。
    */
   for (const substitution of commandSubstitutions(text)) {
     if (!provenHarmless(substitution, depth + 1)) return false
+  }
+
+  if (baseVerbOf(commandTokens[0] ?? '') === 'command' && (commandTokens[1] === '-v' || commandTokens[1] === '-V')) {
+    return true
+  }
+  if (
+    /^rsync\b/i.test(text) &&
+    !/--(?:del|delete|rsh|rsync-path)\b/i.test(text) &&
+    !commandTokens.some((token) => /^(?:-[a-zA-Z]*e|--rsh|--rsync-path)(?:=|$)/i.test(token))
+  ) {
+    return true
   }
 
   /*
@@ -1735,27 +2048,14 @@ function isContainerDeleteOnly(text: string): boolean {
   if (hasExecutionApi(text)) return false
 
   /*
-   * 常见的容器/缓存变量名与标准容器类。
-   *
-   * 刻意收窄：只认这些明确是内存结构的名字。`.delete(` 前面是任意标识符
-   * 时不算 —— 那可能是 `fs` 的包装、也可能是别的危险对象。
+   * 严格收窄为独立容器单语句：<container>.delete(<pureArg>);?。
+   * 绝不能用子串替换后“没看到删除动词就放行”，否则逗号表达式或编码命令里夹带
+   * m.delete(0)（如 m.delete(0), require("fs")["rmSync"]("/x")）会整段短路放行。
    */
-  const pattern =
-    /\b(?:map|set|weakmap|weakset|cache\w*|\w*map|\w*set|\w*cache|m|s|registry|store|pool|queue|list|dict|tree|index|memo)\s*\.\s*delete\s*\(/gi
-
-  const code = blankQuotedContent(text)
-  if (!pattern.test(code)) return false
-
-  /*
-   * 移除容器调用后，再检查是否还有删除痕迹。
-   */
-  const without = code.replace(pattern, ' ')
-
-  if (containsDeleteCommand(without)) return false
-  if (hasCallStyleDelete(without)) return false
-  if (tokenize(without).some((t) => isDeleteArgumentMarker(t))) return false
-
-  return true
+  const trimmed = text.trim()
+  const standalone =
+    /^(?:(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*)?(?:map|set|weakmap|weakset|cache\w*|\w*map|\w*set|\w*cache|m|s|registry|store|pool|queue|list|dict|tree|index|memo)\s*\.\s*delete\s*\(\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null|undefined|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\)\s*;?$/i
+  return standalone.test(trimmed)
 }
 
 /**
@@ -1821,8 +2121,8 @@ function isReadOnlyExpression(text: string): boolean {
    */
   if (/^-?\d+(?:\.\d+)?$/.test(t)) return true
   if (/^(?:true|false|null|undefined|NaN|Infinity|True|False|None)$/.test(t)) return true
-  if ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) {
-    return t.length >= 2
+  if (/^'(?:[^'\\]|\\.)*'$|^"(?:[^"\\]|\\.)*"$/.test(t)) {
+    return true
   }
   if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(t)) return true
 
@@ -2279,7 +2579,7 @@ export function parseCommand(command: string): CommandVerdict {
   // **必须排在 unwrap 之前**：`powershell -EncodedCommand <base64>` 也会命中
   // unwrap 的包装器分支，而它的"脚本体"只是一串 base64 —— 若先走 unwrap，
   // 那串字符不含删除动词，会被判成无害放行。那是真实绕过。
-  if (OPAQUE_EXECUTION.some((pattern) => pattern.test(raw))) {
+  if (OPAQUE_EXECUTION.some((pattern) => pattern.test(raw) || pattern.test(analyzed))) {
     const recursive = RECURSIVE_FLAGS.some((flag) => lower.includes(flag))
     /*
      * 不透明执行是 `unverifiable`：我们**看不到**内容，不是"看到了删除"。
@@ -2393,8 +2693,13 @@ export function parseCommand(command: string): CommandVerdict {
   const matchSource = containerOnly ? commentFree.replace(containerPattern, ' ') : commentFree
   const matchBlanked = containerOnly ? quotedBlanked.replace(containerPattern, ' ') : quotedBlanked
 
-  const outsideQuotesHit = DELETE_PATTERNS.find((entry) => entry.pattern.test(matchBlanked))
-  const anyHit = DELETE_PATTERNS.find((entry) => entry.pattern.test(matchSource))
+  const analyzedBlanked = blankQuotedContent(analyzed)
+  const outsideQuotesHit =
+    DELETE_PATTERNS.find((entry) => entry.pattern.test(matchBlanked)) ??
+    (containerOnly ? undefined : DELETE_PATTERNS.find((entry) => entry.pattern.test(analyzedBlanked)))
+  const anyHit =
+    DELETE_PATTERNS.find((entry) => entry.pattern.test(matchSource)) ??
+    (containerOnly ? undefined : DELETE_PATTERNS.find((entry) => entry.pattern.test(analyzed)))
 
   /**
    * 是否在用包装器执行引号里的内容。

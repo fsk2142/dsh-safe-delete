@@ -438,7 +438,12 @@ async function main(argv) {
 
     case 'list': {
       if (store === undefined) return missingBuild()
-      const entries = await store.listSafeZone(stateDir())
+      const listed = await store.listSafeZoneDetailed(stateDir())
+      if (listed.corrupt !== undefined) {
+        process.stderr.write(`error: ${listed.corrupt}\n`)
+        return 1
+      }
+      const entries = listed.entries
       if (entries.length === 0) {
         process.stdout.write('safe zone is empty\n')
         return 0
@@ -460,7 +465,14 @@ async function main(argv) {
         return 2
       }
       if (store === undefined) return missingBuild()
-      const { restoredTo } = await store.restoreFromSafeZone(stateDir(), id)
+      const dir = stateDir()
+      const { restoredTo } = await store.restoreFromSafeZone(dir, id)
+      try {
+        const { appendAudit } = await import('../lib/audit.js')
+        appendAudit(dir, { event: 'restore', target: restoredTo, tool: 'cli', detail: `id=${id}` })
+      } catch {
+        /* 审计失败不阻断已完成的取回 */
+      }
       process.stdout.write(`restored to: ${restoredTo}\n`)
       return 0
     }
@@ -476,7 +488,12 @@ async function main(argv) {
        */
       const permanent = rest.includes('--permanent')
       const alsoYes = rest.includes('--yes')
-      const entries = await store.listSafeZone(stateDir())
+      const listed = await store.listSafeZoneDetailed(stateDir())
+      if (listed.corrupt !== undefined) {
+        process.stderr.write(`error: ${listed.corrupt}\n`)
+        return 1
+      }
+      const entries = listed.entries
       const { selectForPrune, safeZoneBytes } = await import('../lib/prune.js')
       const cfg = readConfigDefaults()
       if (cfg.source !== 'file') process.stdout.write(`(${cfg.note})\n`)
@@ -535,6 +552,17 @@ async function main(argv) {
           if (result.ok) {
             moved += 1
             movedBytes += entry.bytes
+            try {
+              const { appendAudit } = await import('../lib/audit.js')
+              appendAudit(stateDir(), {
+                event: 'prune',
+                target: entry.originalPath,
+                tool: 'cli',
+                detail: `id=${entry.id} permanent=true`,
+              })
+            } catch {
+              /* 审计失败不阻断输出 */
+            }
             process.stdout.write(`erased ${entry.id}  ${humanBytes(entry.bytes)}  ${entry.originalPath}\n`)
           } else {
             failed += 1
@@ -551,19 +579,62 @@ async function main(argv) {
         return 0
       }
 
-      // 批量回收：worker 的执行体会按批聚合，每批一次回收调用。
-      const { pruneNowForWorker } = await import('../lib/cleanup-run.js')
+      // 批量回收：先抢 cleanup.lock 防止与后台 cleanup-worker 并发竞争。
+      const { pruneNowForWorker, tryAcquireLock, releaseCleanupLock } = await import('../lib/cleanup-run.js')
+      const dir = stateDir()
+      const ownerToken = `cli-${process.pid}-${Date.now()}`
+      let staleReason
+      const acquired = tryAcquireLock(dir, 10 * 60 * 1000, ownerToken, (reason) => {
+        staleReason = reason
+      })
+      if (!acquired) {
+        const message =
+          staleReason !== undefined
+            ? `refusing: cleanup cannot start (${staleReason}).\n`
+            : 'refusing: another cleanup is already running (cleanup.lock is held).\n'
+        process.stderr.write(message)
+        return 1
+      }
       const before = selected.length
       const beforeBytes = safeZoneBytes(selected)
 
+      let lockReleased = false
+      const releaseOnce = () => {
+        if (lockReleased) return
+        lockReleased = true
+        releaseCleanupLock(dir, ownerToken)
+      }
+      const onSigInt = () => {
+        releaseOnce()
+        process.exit(130)
+      }
+      const onSigTerm = () => {
+        releaseOnce()
+        process.exit(143)
+      }
+      process.once('exit', releaseOnce)
+      process.once('SIGINT', onSigInt)
+      process.once('SIGTERM', onSigTerm)
+
       process.stdout.write(`recycling ${before} entr(ies), ${humanBytes(beforeBytes)} in batches...\n`)
       const t0 = Date.now()
-      const result = await pruneNowForWorker(stateDir(), before)
+      let result
+      try {
+        result = await pruneNowForWorker(dir, before)
+      } finally {
+        releaseOnce()
+        process.removeListener('exit', releaseOnce)
+        process.removeListener('SIGINT', onSigInt)
+        process.removeListener('SIGTERM', onSigTerm)
+      }
       const elapsed = ((Date.now() - t0) / 1000).toFixed(1)
 
       process.stdout.write(
         `total: ${result.recycled} of ${before} entr(ies) moved to the recycle bin in ${elapsed}s\n`,
       )
+      if (result.blockedReason !== undefined) {
+        process.stderr.write(`blocked: ${result.blockedReason}\n`)
+      }
       if (result.skipped > 0) {
         process.stdout.write(
           `${result.skipped} entr(ies) left in the safe zone because the recycle bin was unavailable.\n`,
@@ -575,7 +646,12 @@ async function main(argv) {
 
     case 'status': {
       if (store === undefined) return missingBuild()
-      const entries = await store.listSafeZone(stateDir())
+      const listed = await store.listSafeZoneDetailed(stateDir())
+      if (listed.corrupt !== undefined) {
+        process.stderr.write(`error: ${listed.corrupt}\n`)
+        return 1
+      }
+      const entries = listed.entries
       const total = entries.reduce((sum, e) => sum + e.bytes, 0)
       const cfg = readConfigDefaults()
       const suffix = cfg.source === 'file' ? '' : `  (${cfg.note})`

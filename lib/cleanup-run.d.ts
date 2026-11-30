@@ -1,4 +1,64 @@
 import { o as Recycler, t as PermanentDeleteRisk } from "./chunks/recycle.js";
+//#region src/cleanup.d.ts
+/**
+ * 尝试获取清理锁。
+ *
+ * ## 为什么锁里要写 pid
+ *
+ * 只按文件存在与否判断，会在子进程崩溃后永久卡住；只按 `mtime` 过期判断，
+ * 又会误杀一个正在慢慢跑的长任务。两者结合：过期 **且** pid 已死才接管。
+ *
+ * ## 为什么要 owner token
+ *
+ * 第一版用 `pid` 判断所有权，结果**锁永远释放不掉**：锁由主进程创建
+ * （`pid = 主进程`），而释放发生在 worker 里（`pid = worker`），两个 pid
+ * 永不相等，`releaseLock` 的所有权检查必然失败。表现是"第一次清理之后，
+ * 后续每次清理都被 `another cleanup holds the lock` 挡住"。
+ *
+ * 现在锁里带一个随机 `token`：谁创建锁谁拿到 token，创建者把它传给 worker；
+ * 释放时比对 token，而不是比对 pid。
+ *
+ * ## pid 必须是 **worker 的**，不是主进程的（2026-10-30 复审 SD-02）
+ *
+ * 第一版把 `pid: process.pid` 写进锁 —— 那是**主进程**的 pid。清理实际由
+ * spawn 出来的子进程执行，于是 worker 崩溃时出现了最糟的组合：
+ *
+ * ```
+ * worker 崩溃          ← 锁没释放
+ * 主进程还活着          ← holderAlive 永远为真
+ * → 即使锁过期 10 小时，接管判据 age > stale && !alive 也永不成立
+ * ```
+ *
+ * 结果是"清理永久停摆，直到重启 DSH"。隔离复现证实：写一个
+ * `{pid: 活着的调度方, at: 11 分钟前}` 的锁，`eligibleForTakeover` 为 false。
+ *
+ * 现在分两个阶段写锁：
+ *
+ * 1. 主进程派发时写 `{ pid: 主进程, token, requestId }` —— 这一小段窗口里
+ *    还没有 worker，用主进程 pid 是对的（主进程若死，锁自可接管）；
+ * 2. **worker 启动后立刻把 `workerPid` 写进锁**，此后存活判定以它为准。
+ *
+ * 判据因此变成：`workerPid` 存在 → 看它是否活着；否则看 `pid`。
+ *
+ * @param stateDir 安全区目录。
+ * @param staleMs 多久算过期。
+ * @param token 本次要写入锁的 owner token。
+ * @param onStale 检测到"过期但持有者已死"时收到原因说明（本轮**不接管**）。
+ * @returns 拿到锁返回 true。
+ */
+declare function tryAcquireLock(stateDir: string, staleMs: number, token: string, onStale?: (reason: string) => void): boolean;
+/**
+ * 释放清理锁（**只释放自己持有的那把**）。
+ *
+ * 所有权按 `token` 判断而不是 `pid` —— 锁由主进程创建、由 worker 释放，
+ * 两者的 pid 本来就不同。详见 `tryAcquireLock` 的注释。
+ *
+ * @param stateDir 安全区目录。
+ * @param token 创建锁时用的 owner token。
+ * @returns 是否真的删掉了锁。
+ */
+declare function releaseLock(stateDir: string, token: string): boolean;
+//#endregion
 //#region src/cleanup-run.d.ts
 /**
  * 后台回收前的安全闸门结论。
@@ -95,3 +155,4 @@ export declare function pruneNowForWorker(stateDir: string, limit: number, recyc
   };
 }): Promise<WorkerResult>;
 //#endregion
+export { releaseLock as releaseCleanupLock, tryAcquireLock };

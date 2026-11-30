@@ -43,9 +43,9 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } fro
 import { join } from 'node:path'
 
 import type { PermanentDeleteRisk, Recycler } from './recycle'
-import { appendAuditBatch } from './audit'
+import { appendAudit, appendAuditBatch } from './audit'
 import { assessQuota, detectPermanentDeleteRisk, moveToSystemRecycleBin } from './recycle'
-import { listSafeZone, writeIndexFiltered } from './store'
+import { listSafeZone, releaseDeadEntryClaim, tryAcquireEntryClaim, writeIndexFiltered } from './store'
 import { selectForPrune } from './prune'
 import { listBatchIds, recoverAllBatches, updateManifestStatus, writeManifest } from './batch-manifest'
 
@@ -296,6 +296,7 @@ export async function recoverResidualBatches(stateDir: string): Promise<number> 
   const missing: string[] = []
   for (const batch of results) {
     for (const e of batch.entries) {
+      releaseDeadEntryClaim(stateDir, e.id)
       if (e.outcome === 'missing') missing.push(e.id)
     }
   }
@@ -361,6 +362,19 @@ export async function pruneNowForWorker(
   const expired = chosen.slice(0, Math.max(0, limit))
   if (expired.length === 0) return { recycled: 0, skipped: 0 }
 
+  // 全局策略阻断（如 NoRecycleFiles / NukeOnDelete / 策略不可读）在聚合搬运前立即早退，
+  // 避免把所有过期条目来回 rename 到 batches/ 再全部搬回 items/。
+  const preGate = gateForRecycle(0, gate)
+  if (preGate.kind === 'hold') {
+    appendAudit(stateDir, {
+      event: 'prune',
+      target: `${expired.length} item(s)`,
+      tool: 'cleanup-worker',
+      detail: `blocked: ${preGate.reason}`,
+    })
+    return { recycled: 0, skipped: expired.length, blockedReason: preGate.reason }
+  }
+
   let recycled = 0
   let skipped = 0
   /** 本轮被闸门拦下的原因；有值时 recycled 必然是 0。 */
@@ -406,7 +420,9 @@ export async function pruneNowForWorker(
       continue
     }
 
-    const outcome = await recycleBatch(stateDir, batch, recycler, gate)
+    const batchClaims: Array<() => void> = []
+    try {
+    const outcome = await recycleBatch(stateDir, batch, recycler, gate, batchClaims)
     recycled += outcome.recycled
     skipped += outcome.skipped
     if (outcome.blockedReason !== undefined) blockedReason = outcome.blockedReason
@@ -468,6 +484,9 @@ export async function pruneNowForWorker(
       const vanishedSet = new Set(outcome.vanished)
       await writeIndexFiltered(stateDir, (e) => !vanishedSet.has(e.id))
     }
+    } finally {
+      for (const release of batchClaims.reverse()) release()
+    }
 
     /*
      * 推进游标 —— 这里**不再 `break` 整轮**（SD-N07 的修复点）。
@@ -506,6 +525,7 @@ async function recycleBatch(
     detectPermanentDeleteRisk?: () => PermanentDeleteRisk
     assessQuota?: (bytes: number) => { status: 'within' | 'over' | 'unknown'; reason?: string }
   } = {},
+  heldClaims: Array<() => void> = [],
 ): Promise<{
   recycled: number
   skipped: number
@@ -560,45 +580,55 @@ async function recycleBatch(
    */
   const vanished: string[] = []
 
-  // 阶段一：同卷 rename 聚合。任何一条失败都不影响其他条。
+  let claimErrorReason: string | undefined
+  // 阶段一：同卷 rename 聚合。已搬入 batches/ 的条目必须持有 entry claim 直至本批完成
+  // 索引提交或失败回滚，防止并发 destroyEntry 把暂时不在 items/ 的条目误判为已删并清索引。
   for (const entry of batch) {
+    const claim = tryAcquireEntryClaim(stateDir, entry.id)
+    if (claim.status === 'busy') {
+      failed.push({ id: entry.id })
+      continue
+    }
+    if (claim.status === 'error') {
+      claimErrorReason ??= claim.reason
+      appendAudit(stateDir, {
+        event: 'prune',
+        target: entry.originalPath ?? entry.id,
+        tool: 'cleanup-worker',
+        detail: `blocked: ${claim.reason}`,
+      })
+      failed.push({ id: entry.id })
+      continue
+    }
     const from = join(stateDir, 'items', entry.id)
     const to = join(batchItems, entry.id)
+    let keepClaim = false
     try {
       if (!existsSync(from)) {
-        /*
-         * ## "内容不在了"不等于"我们回收了它"（2026-10-30 复审 SD-N05）
-         *
-         * 第一版把这种情况当成成功：
-         *
-         * ```
-         * if (!existsSync(from)) { moved.push(id); continue }
-         * ```
-         *
-         * 于是它被计入 `recycled`、写进 `prune` 审计、并从索引移除。
-         *
-         * 真实交错：用户在这期间执行了 `restore`，内容已回到原路径，
-         * 而索引还没来得及更新（或已被 deleteEntry 处理）。worker 看到
-         * `items/<id>` 空了，就报告"已清理" —— **同一份数据被同时宣称
-         * 恢复成功与清理成功**。
-         *
-         * 现在单独归类为 `vanished`：不计入 recycled、不写 prune 审计，
-         * 只把索引清掉（因为内容确实不在安全区了，留着只会让
-         * `safe_zone_restore` 一直报错）。
-         */
         vanished.push(entry.id)
         continue
       }
       renameSync(from, to)
       moved.push({ id: entry.id })
+      heldClaims.push(claim.release)
+      keepClaim = true
     } catch {
       failed.push({ id: entry.id })
+    } finally {
+      if (!keepClaim) claim.release()
     }
   }
 
   if (moved.length === 0) {
     cleanupBatchDir(batchRoot)
-    return { recycled: 0, skipped: failed.length, removedIds: [], batchId, vanished }
+    return {
+      recycled: 0,
+      skipped: failed.length,
+      removedIds: [],
+      batchId,
+      vanished,
+      ...(claimErrorReason === undefined ? {} : { blockedReason: claimErrorReason }),
+    }
   }
 
   // 全部搬完，进入"准备提交回收"状态。
@@ -763,6 +793,7 @@ async function recycleBatch(
     removedIds: [],
     batchId,
     vanished,
+    ...(claimErrorReason === undefined ? {} : { blockedReason: claimErrorReason }),
   }
 }
 
@@ -800,3 +831,6 @@ function cleanupBatchDir(batchRoot: string): boolean {
   }
 }
 
+
+/** @internal 供 CLI prune 与内部清理流程共享 cleanup.lock。 */
+export { releaseCleanupLock, tryAcquireLock } from './cleanup'

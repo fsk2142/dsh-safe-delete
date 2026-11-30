@@ -194,6 +194,85 @@ async function withStoreClaim<T>(stateDir: string, kind: 'source' | 'entry', key
   return withStoreClaims(stateDir, kind, [key], job)
 }
 
+/** @internal 非阻塞获取条目级 claim 的结构化结果。 */
+export type EntryClaimAttempt =
+  | { status: 'acquired'; release: () => void }
+  | { status: 'busy' }
+  | { status: 'error'; reason: string }
+
+/**
+ * @internal 非阻塞获取条目级 claim；供后台清理在搬运 items/<id> 到 batches/ 之前使用。
+ *
+ * 与 `acquireStoreClaim` 保持同一协议：遇到 EEXIST 且旧 holder 超过 `CLAIM_STALE_MS`
+ * 且所属进程已死亡时，二次核对 token 后回收旧 claim 并重试一次；区分活占用 (`busy`) 与
+ * I/O 错误 (`error`)。
+ */
+export function tryAcquireEntryClaim(stateDir: string, id: string): EntryClaimAttempt {
+  try {
+    mkdirSync(path.join(stateDir, '.claims'), { recursive: true })
+  } catch (error) {
+    return {
+      status: 'error',
+      reason: `cannot create claims directory: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const file = storeClaimPath(stateDir, 'entry', id)
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token })
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(file, payload, { encoding: 'utf8', flag: 'wx' })
+      return { status: 'acquired', release: () => releaseStoreClaim({ file, token }) }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST') {
+        return {
+          status: 'error',
+          reason: `cannot create entry claim at ${file}: ${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+      if (attempt > 0) return { status: 'busy' }
+      const holder = readStoreClaim(file)
+      if (holder === null || Date.now() - holder.at <= CLAIM_STALE_MS || claimOwnerAlive(holder.pid)) {
+        return { status: 'busy' }
+      }
+      // 二次确认 token 与进程已死亡后才清理崩溃遗留 claim。
+      const current = readStoreClaim(file)
+      if (current?.token !== holder.token || claimOwnerAlive(current.pid)) {
+        return { status: 'busy' }
+      }
+      try {
+        unlinkSync(file)
+      } catch (removeError) {
+        if ((removeError as NodeJS.ErrnoException).code === 'ENOENT') continue
+        return {
+          status: 'error',
+          reason: `cannot recover stale entry claim ${file}: ${removeError instanceof Error ? removeError.message : String(removeError)}`,
+        }
+      }
+    }
+  }
+  return { status: 'busy' }
+}
+
+/**
+ * @internal 清理崩溃 worker 残留的死 owner 条目 claim（供 recoverResidualBatches 使用）。
+ * 只在确认 holder 所属进程已死亡且 token 匹配时删除，绝不触碰活跃操作持有的 claim。
+ */
+export function releaseDeadEntryClaim(stateDir: string, id: string): void {
+  const file = storeClaimPath(stateDir, 'entry', id)
+  const holder = readStoreClaim(file)
+  if (holder === null || claimOwnerAlive(holder.pid)) return
+  const current = readStoreClaim(file)
+  if (current?.token !== holder.token || claimOwnerAlive(current.pid)) return
+  try {
+    unlinkSync(file)
+  } catch {
+    /* 清理失败不影响恢复流程 */
+  }
+}
+
 /**
  * 把保留天数收进安全区间。
  *
@@ -1625,10 +1704,10 @@ function placeNoReplace(
      *
      * link 成功 → 两个名字指向同一 inode → 删掉 source 那个名字即可。
      */
+    let linked = false
     try {
       linkSync(source, candidate)
-      rmSync(source, { force: true })
-      return
+      linked = true
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === 'EEXIST') throw new Error('claim-polluted')
@@ -1639,6 +1718,14 @@ function placeNoReplace(
       if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'ENOSYS') {
         throw error
       }
+    }
+    if (linked) {
+      try {
+        rmSync(source, { force: true })
+      } catch {
+        /* 链接已落位且指向同一 inode；源文件残留会在外层清理条目目录时再试一次 */
+      }
+      return
     }
 
     /*
@@ -1963,6 +2050,12 @@ export async function destroyEntry(
     })
   }
   if (!existsSync(dir)) {
+    if (hasPendingBatchEntry(stateDir, id)) {
+      return {
+        ok: false,
+        reason: `entry "${id}" is still present in a pending cleanup batch under batches/; recover residual batches first`,
+      }
+    }
     // 磁盘上已经没有了：只清理索引，不算失败。
     await commitRemoval()
     return { ok: true, via: 'permanent' }
@@ -2004,6 +2097,24 @@ export async function destroyEntry(
   await commitRemoval()
   return { ok: true, via }
   })
+}
+
+/**
+ * 检查条目是否仍停留在未恢复的 `batches/<batchId>/items/<id>` 中。
+ * 回收失败且回滚目标被占用时，内容会暂留批次目录；此时绝不能让 `destroyEntry`
+ * 误判为“磁盘已空”而删除索引。读目录失败时 fail-closed 返回 true。
+ */
+function hasPendingBatchEntry(stateDir: string, id: string): boolean {
+  const batchesRoot = path.join(stateDir, 'batches')
+  if (!existsSync(batchesRoot)) return false
+  try {
+    for (const batchId of readdirSync(batchesRoot)) {
+      if (existsSync(path.join(batchesRoot, batchId, ITEMS_DIR, id))) return true
+    }
+    return false
+  } catch {
+    return true
+  }
 }
 
 /** 安全区是否为空（含磁盘上无残留条目）。 */

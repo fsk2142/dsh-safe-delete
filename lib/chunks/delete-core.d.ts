@@ -199,7 +199,9 @@ declare function isInsideStateDir(target: string, stateDir: string): boolean;
  *   a) 路径危险（家目录、profile 清单、node_modules…）；
  *   b) 这一单太大量（条目数或字节数超阈值）。
  */
-declare function decideGate(target: string, description: TargetDescription, ctx: Pick<DeleteContext, 'env' | 'confirmFileCount' | 'confirmBytes'>): GateDecision;
+declare function decideGate(target: string, description: TargetDescription, ctx: Pick<DeleteContext, 'env' | 'confirmFileCount' | 'confirmBytes'> & {
+  realpathSync?: (p: string) => string;
+}): GateDecision;
 /**
  * 一次删除的「空间后果」预估。
  *
@@ -362,6 +364,6 @@ declare function describeRecycled(result: Extract<DeleteResult, {
  * @param stateDir 安全区根目录。
  * @returns 拒绝原因；可以删时返回 `undefined`。
  */
-declare function hardRefusal(target: string, stateDir: string): string | undefined;
+declare function hardRefusal(target: string, stateDir: string, realpathFn?: (p: string) => string): string | undefined;
 //#endregion
 export { verifyTargetIdentity as A, humanBytes as C, permanentRiskOf as D, normalizeDestination as E, ClassifyEnv as M, redactReason as O, hardRefusal as S, isInsideStateDir as T, describeMoved as _, DeleteResult as a, describeSpaceRisks as b, SpaceForecastContext as c, approveRecycleRisk as d, boundReason as f, describeApprovalRequest as g, deletePath as h, DeleteRequest as i, verifyTargetSnapshot as j, verifyExecutionTarget as k, approvalFailureText as l, decideGate as m, DeleteContext as n, GateDecision as o, captureTargetSnapshot as p, DeleteDestination as r, SpaceForecast as s, ApprovalOutcome as t, approveGate as u, describePreview as v, isDriveRoot as w, forecastSpace as x, describeRecycled as y };

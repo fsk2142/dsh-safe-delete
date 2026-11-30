@@ -24,12 +24,24 @@ import path from 'node:path'
 
 import { appendAudit } from './audit'
 import type { ClassifyEnv } from './classify'
-import { classifyPath } from './classify'
+import { classifyPath, resolveExistingRealpathSync, strictestClassification } from './classify'
 import { isUnresolvableTarget, parseCommand } from './command'
 import { runCommand } from './commands'
 import { readCleanupJob, requestCleanup } from './cleanup'
 import { Config, unwrapConfig } from './config'
-import { decideGate, deletePath, describeMoved, describePreview, describeRecycled, humanBytes, normalizeDestination, captureTargetSnapshot, type DeleteDestination } from './delete-core'
+import {
+  captureTargetSnapshot,
+  decideGate,
+  deletePath,
+  describeMoved,
+  describePreview,
+  describeRecycled,
+  describeSpaceRisks,
+  forecastSpace,
+  humanBytes,
+  normalizeDestination,
+  type DeleteDestination,
+} from './delete-core'
 import { detectPermanentDeleteRisk, createPermanentDeleteRiskProvider, assessQuota } from './recycle'
 import { createSharedMeasure, describeTarget } from './describe'
 import { appliesStop, recordDenial, stopClause } from './escalate'
@@ -318,10 +330,16 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
 
   /** 冻结模式选择器，防止审批后改写 match/olderThan/exclude 扩大授权范围。 */
   const patternSelectors = (args: Record<string, unknown>): Pick<DeleteExecutionSnapshot, 'match' | 'olderThan' | 'exclude'> => ({
-    ...(typeof args['match'] === 'string' ? { match: args['match'] } : {}),
-    ...(typeof args['olderThan'] === 'string' ? { olderThan: args['olderThan'] } : {}),
+    ...(typeof args['match'] === 'string' ? { match: args['match'].trim() } : {}),
+    ...(typeof args['olderThan'] === 'string' ? { olderThan: args['olderThan'].trim() } : {}),
     ...(Array.isArray(args['exclude'])
-      ? { exclude: Object.freeze([...args['exclude']] as string[]) }
+      ? {
+          exclude: Object.freeze(
+            args['exclude']
+              .filter((value): value is string => typeof value === 'string')
+              .map((value) => value.trim()),
+          ),
+        }
       : {}),
   })
 
@@ -590,7 +608,11 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
       const isPatternForm = typeof args.root === 'string' && args.root.trim() !== ''
       if (isPatternForm) {
         const rootPath = path.resolve(String(args.root))
-        const classification = classifyPath(rootPath, env)
+        const realRoot = resolveExistingRealpathSync(rootPath)
+        const classification =
+          realRoot === undefined
+            ? 'protected'
+            : strictestClassification(classifyPath(rootPath, env), classifyPath(realRoot, env))
 
         /*
          * `never`：用户明确表示"不要问我"。
@@ -761,7 +783,7 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
        */
 
 
-      const plan = (() => {
+      const plan = await (async () => {
         try {
           let fileCount = 0
           let bytes = 0
@@ -819,6 +841,20 @@ function applyInner(ctx: PluginContext, config: SafeDeleteConfig): void {
             if (gate.needsApproval) {
               dangerousPaths.push(target)
               dangerousReasons.push(...gate.reasons)
+            }
+            if (!recycleMode && booleanOf('crossVolumeCopy', false)) {
+              const forecast = await forecastSpace(
+                description,
+                { stateDir, crossVolumeCopy: true },
+                target,
+              )
+              if (!forecast.copyWillNotFit) {
+                const spaceRisks = describeSpaceRisks(forecast)
+                if (spaceRisks.length > 0) {
+                  dangerousPaths.push(target)
+                  dangerousReasons.push(...spaceRisks)
+                }
+              }
             }
           }
 

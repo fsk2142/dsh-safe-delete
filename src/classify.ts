@@ -11,6 +11,7 @@
 
 import os from 'node:os'
 import path from 'node:path'
+import { realpathSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 
 import type { Classification } from './types'
@@ -54,16 +55,40 @@ const PROTECTED_PROFILE_FILES = [
 /** 受保护的 home 级文件名。 */
 const PROTECTED_HOME_FILES = ['cordis.patch.yml', 'settings.yaml'] as const
 
-/** 路径是否使用 Windows 语法（驱动器、UNC 或 NT 扩展前缀）。 */
+/** 路径是否使用 Windows 语法（驱动器、UNC、NT 扩展前缀或 Win32 设备命名空间）。 */
 function isWindowsPathSyntax(p: string): boolean {
-  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\') || p.startsWith('\\??\\')
+  return (
+    /^[A-Za-z]:[\\/]/.test(p) ||
+    p.startsWith('\\\\') ||
+    p.startsWith('\\??\\') ||
+    /^\/\/[?.]\//.test(p)
+  )
 }
 
-/** 去掉 Windows 扩展前缀；扩展 UNC 转回普通 UNC。 */
+/**
+ * 是否为无法安全映射到普通盘符或 UNC 的 Windows 设备/卷命名空间路径
+ * （例如 \\?\Volume{...}、\\?\GLOBALROOT\...、\Device\...、//?/Volume{...}）。
+ * 这类路径可能指向任意受保护目录或状态目录，必须 fail-closed。
+ */
+export function isWindowsDeviceNamespace(p: string): boolean {
+  const normalized = p.replace(/\//g, '\\')
+  if (/^\\device\\/i.test(normalized)) return true
+  const prefixMatch = /^(?:\\\\[?.]|\\\?\?)\\(.*)$/.exec(normalized)
+  if (prefixMatch === null) return false
+  const rest = prefixMatch[1] ?? ''
+  if (/^[A-Za-z]:(?:\\|$)/.test(rest)) return false
+  if (/^unc\\/i.test(rest)) return false
+  return true
+}
+
+/** 去掉 Windows 扩展/设备前缀；扩展 UNC 转回普通 UNC。 */
 function stripWindowsPrefix(p: string): string {
-  if (p.slice(0, 8).toLowerCase() === '\\\\?\\unc\\') return `\\\\${p.slice(8)}`
-  if (p.startsWith('\\\\?\\')) return p.slice(4)
-  if (p.startsWith('\\??\\')) return p.slice(4)
+  const lead = p.replace(/^\/\//, '\\\\').replace(/^(\\\\[?.])\//, '$1\\')
+  if (lead.slice(0, 8).toLowerCase() === '\\\\?\\unc\\') return `\\\\${lead.slice(8)}`
+  if (lead.slice(0, 8).toLowerCase() === '\\\\.\\unc\\') return `\\\\${lead.slice(8)}`
+  if (lead.startsWith('\\\\?\\') || lead.startsWith('\\\\.\\') || lead.startsWith('\\??\\')) {
+    return lead.slice(4)
+  }
   return p
 }
 
@@ -180,6 +205,79 @@ function hasNodeModulesSegment(p: string): boolean {
     .includes('node_modules')
 }
 
+const CLASSIFICATION_RANK: Record<Classification, number> = {
+  free: 0,
+  confirm: 1,
+  protected: 2,
+}
+
+/** 取两个路径分级中更严格的一档（protected > confirm > free）。 */
+export function strictestClassification(a: Classification, b: Classification): Classification {
+  return CLASSIFICATION_RANK[a] >= CLASSIFICATION_RANK[b] ? a : b
+}
+
+/**
+ * 同步解析目标**父目录**的真实路径并拼回末段名，不跟随叶节点自身 symlink。
+ *
+ * 删除一个指向受保护文件的叶节点 symlink 只会取消链接本身；但通过指向受保护目录的
+ * 父目录 symlink（如 `alias-dsh/settings.yaml`）删除子项会真正删掉受保护目标。
+ * 遇到不存在的祖先时向上回溯；其它错误静默回退为 `resolve` 结果。
+ */
+export function resolveParentRealpathSync(
+  target: string,
+  realpathFn: (p: string) => string = realpathSync,
+): string | undefined {
+  if (isWindowsDeviceNamespace(target)) return undefined
+  const api = pathApiFor(target)
+  const resolved = api.resolve(target)
+  const parent = api.dirname(resolved)
+  if (parent === resolved) return resolved
+  const base = api.basename(resolved)
+  let current = parent
+  const missing: string[] = []
+  while (true) {
+    try {
+      const real = realpathFn(current)
+      return missing.length === 0 ? api.join(real, base) : api.join(real, ...missing, base)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      // 非 ENOENT/ENOTDIR（如 EPERM/EACCES/ELOOP）必须 fail-closed，返回 undefined 由调用方按受保护/拒绝处理。
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined
+      const nextParent = api.dirname(current)
+      if (nextParent === current) return resolved
+      missing.unshift(api.basename(current))
+      current = nextParent
+    }
+  }
+}
+
+/**
+ * 同步解析路径自身（或最近已存在祖先）的真实路径，用于目录根与状态目录比较。
+ * 遇到非 ENOENT/ENOTDIR 错误时返回 undefined（fail-closed）。
+ */
+export function resolveExistingRealpathSync(
+  target: string,
+  realpathFn: (p: string) => string = realpathSync,
+): string | undefined {
+  if (isWindowsDeviceNamespace(target)) return undefined
+  const api = pathApiFor(target)
+  let current = api.resolve(target)
+  const missing: string[] = []
+  while (true) {
+    try {
+      const real = realpathFn(current)
+      return missing.length === 0 ? real : api.join(real, ...missing)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined
+      const nextParent = api.dirname(current)
+      if (nextParent === current) return api.resolve(target)
+      missing.unshift(api.basename(current))
+      current = nextParent
+    }
+  }
+}
+
 /**
  * 判断一个路径的分级。
  *
@@ -187,6 +285,7 @@ function hasNodeModulesSegment(p: string): boolean {
  * @param env 分类事实。
  */
 export function classifyPath(absPath: string, env: ClassifyEnv): Classification {
+  if (isWindowsDeviceNamespace(absPath)) return 'protected'
   const windowsSyntax = process.platform === 'win32' || isWindowsPathSyntax(absPath)
   const target = normalize(windowsSyntax ? stripNtfsAds(stripWindowsPrefix(absPath)) : absPath)
   const home = normalize(env.home)

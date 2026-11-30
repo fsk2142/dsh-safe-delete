@@ -23,6 +23,29 @@ export interface MoveOptions {
    */
   description?: TargetDescription;
 }
+/** @internal 非阻塞获取条目级 claim 的结构化结果。 */
+export type EntryClaimAttempt = {
+  status: 'acquired';
+  release: () => void;
+} | {
+  status: 'busy';
+} | {
+  status: 'error';
+  reason: string;
+};
+/**
+ * @internal 非阻塞获取条目级 claim；供后台清理在搬运 items/<id> 到 batches/ 之前使用。
+ *
+ * 与 `acquireStoreClaim` 保持同一协议：遇到 EEXIST 且旧 holder 超过 `CLAIM_STALE_MS`
+ * 且所属进程已死亡时，二次核对 token 后回收旧 claim 并重试一次；区分活占用 (`busy`) 与
+ * I/O 错误 (`error`)。
+ */
+export declare function tryAcquireEntryClaim(stateDir: string, id: string): EntryClaimAttempt;
+/**
+ * @internal 清理崩溃 worker 残留的死 owner 条目 claim（供 recoverResidualBatches 使用）。
+ * 只在确认 holder 所属进程已死亡且 token 匹配时删除，绝不触碰活跃操作持有的 claim。
+ */
+export declare function releaseDeadEntryClaim(stateDir: string, id: string): void;
 /**
  * 按谓词过滤索引并写回，**过滤的是锁内重读到的最新索引**。
  *
