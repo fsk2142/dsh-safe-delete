@@ -5,7 +5,6 @@ import { join } from 'node:path'
 
 import { captureTargetSnapshot } from '../src/delete-core'
 import { describeTarget } from '../src/describe'
-import { listSafeZone } from '../src/store'
 import { createTools, type ToolDeps } from '../src/tools'
 import type { DeleteExecutionSnapshot } from '../src/types'
 import { scratchDir } from './support/tmpdir'
@@ -107,8 +106,8 @@ describe('deleteMany audit fixes', () => {
     expect(result.ok).toBe(false)
     expect(result.error).toMatch(/changed|approval/i)
     expect(existsSync(a)).toBe(false)
+    // v3 没有安全区可回落：替换对象必须原样留在原地。
     expect(readFileSync(b, 'utf8')).toBe('replacement object')
-    expect(await listSafeZone(base.state)).toHaveLength(0)
   })
 
   it.each([
@@ -142,10 +141,9 @@ describe('deleteMany audit fixes', () => {
     expect(result.ok).toBe(false)
     expect(result.error).toMatch(/changed|identity|fallback/i)
     expect(readFileSync(b, 'utf8')).toBe('replacement object')
-    expect(await listSafeZone(base.state)).toHaveLength(0)
   })
 
-  it('prints immediately rejected paths only once when another item falls back', async () => {
+  it('prints a missing path only once even when another item fails to recycle', async () => {
     const base = fixture()
     const recycled = join(base.work, 'recycled.txt')
     const fallback = join(base.work, 'fallback.txt')
@@ -165,11 +163,11 @@ describe('deleteMany audit fixes', () => {
 
     expect(result.text.split(missing).length - 1).toBe(1)
     expect(existsSync(recycled)).toBe(false)
-    expect(existsSync(fallback)).toBe(false)
-    expect(await listSafeZone(base.state)).toHaveLength(1)
+    // v3 不回落到安全区：失败项原样留在磁盘上。
+    expect(existsSync(fallback)).toBe(true)
   })
 
-  it('counts bytes only for entries that were successfully moved', async () => {
+  it('reports only the successfully recycled entries as moved', async () => {
     const base = fixture()
     const files = [
       join(base.work, 'five.txt'),
@@ -179,21 +177,29 @@ describe('deleteMany audit fixes', () => {
     writeFileSync(files[0]!, '12345')
     writeFileSync(files[1]!, '123456')
     writeFileSync(files[2]!, '1234567')
-    let nowCalls = 0
     const tool = safeDelete(deps(base, {
-      now: () => {
-        if (nowCalls === 0) rmSync(files[2]!)
-        nowCalls += 1
-        return Date.now()
+      destination: 'recycle-bin',
+      permanentDeleteRisk: { status: 'safe', risky: false },
+      recyclerMany: () => {
+        rmSync(files[0]!)
+        rmSync(files[1]!)
+        return {
+          ok: false,
+          reason: 'one item was locked',
+          recycled: 2,
+          succeededPaths: [files[0]!, files[1]!],
+          failedPaths: [files[2]!],
+        }
       },
     }))
 
     const result = await tool.execute({ paths: files })
 
     expect(result.ok).toBe(false)
-    expect(result.text).toContain('Deleted 2 of 3')
-    expect(result.text).toContain('11 B')
-    expect(result.text).not.toContain('18 B')
-    expect(await listSafeZone(base.state)).toHaveLength(2)
+    expect(result.text).toContain('Moved 2 item(s)')
+    expect(result.text).toContain('Failed to recycle 1 item(s)')
+    expect(result.text).toContain(files[2]!)
+    expect(existsSync(files[0]!)).toBe(false)
+    expect(existsSync(files[2]!)).toBe(true)
   })
 })

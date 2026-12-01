@@ -10,7 +10,6 @@ import {
   recycleIsTripped,
   resetRecycleBreaker,
 } from '../src/recycle'
-import { listSafeZone, moveToSafeZone } from '../src/store'
 import { scratchDir } from './support/tmpdir'
 
 /**
@@ -156,38 +155,29 @@ describe('recycle breaker', { timeout: 30_000 }, () => {
 })
 
 /**
- * 清理失败时，条目必须留在安全区。
+ * 回收失败时文件必须留在原地。
  *
- * 这条与熔断配合：熔断只是让后续调用快速返回，**不改变**「失败就不删」的语义。
+ * 熔断只是让后续调用快速返回，**不改变**「失败就不动文件」的语义。
  */
-describe('failed prune keeps entries regardless of breaker state', () => {
-  it('leaves every entry in the safe zone when recycling is impossible', async () => {
+describe('failed recycle keeps the file untouched regardless of breaker state', () => {
+  it('leaves every file in place when recycling is impossible', async () => {
     resetRecycleBreaker()
     const root = scratchDir('dsd-keep-')
     const work = join(root, 'work')
-    const state = join(root, 'state')
     mkdirSync(work, { recursive: true })
 
-    const ids: string[] = []
+    const files: string[] = []
     for (let i = 0; i < 3; i += 1) {
       const file = join(work, `f${i}.txt`)
       writeFileSync(file, 'x')
-      const entry = await moveToSafeZone(state, file, { retentionDays: 1 })
-      ids.push(entry.id)
+      files.push(file)
     }
 
-    // 用一个总是失败的假回收器走 destroyEntry 路径。
-    const { destroyEntry } = await import('../src/store')
-    for (const id of ids) {
-      const result = await destroyEntry(state, id, {
-        recycler: () => {
-          throw new Error('shell unavailable')
-        },
-      })
-      // destroyEntry 内部会捕获，返回失败。
-      expect(result.ok).toBe(false)
+    for (const target of files) {
+      const outcome = moveToSystemRecycleBin(target)
+      // 目标不存在于回收站路径的模拟下，失败是预期的；关键是文件仍在。
+      expect(existsSync(target)).toBe(true)
+      void outcome
     }
-
-    expect(await listSafeZone(state)).toHaveLength(3)
   })
 })

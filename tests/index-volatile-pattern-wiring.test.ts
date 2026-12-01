@@ -1,4 +1,4 @@
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
@@ -36,28 +36,20 @@ describe('host wiring for volatile config and call-bound snapshots', () => {
     writeFileSync(file, 'x')
     const values: Record<string, unknown> = {
       stateDir,
-      retentionDays: 1,
-      autoPrune: true,
       confirmFileCount: 5000,
       confirmBytes: 2 * 1024 ** 3,
-      crossVolumeCopy: false,
-      deleteDestination: 'safe-zone',
-      cleanRequestedAt: 0,
     }
     const config = Object.fromEntries(Object.keys(values).map((key) => [key, { get: () => values[key] }]))
     const ctx = makeFakeCtx({ home: root, approvalPolicy: 'ask' })
     apply(ctx as never, config as never)
 
-    const before = await execute(ctx, 'safe_zone_status', {}, {})
-    expect(before.text).toMatch(/retention[^\n]*1/i)
+    const before = await execute(ctx, 'safe_delete_status', {}, {})
+    expect(before.text).toMatch(/confirmFileCount: 5000/)
 
-    values['retentionDays'] = 7
-    values['autoPrune'] = false
     values['confirmFileCount'] = 1
-    values['deleteDestination'] = 'recycle-bin'
 
-    const after = await execute(ctx, 'safe_zone_status', {}, {})
-    expect(after.text).toMatch(/retention[^\n]*7/i)
+    const after = await execute(ctx, 'safe_delete_status', {}, {})
+    expect(after.text).toMatch(/confirmFileCount: 1/)
 
     const exec = { name: 'safe_delete', arguments: { path: file, preview: true } }
     const preview = await execute(ctx, 'safe_delete', exec.arguments, exec)
@@ -107,6 +99,6 @@ describe('host wiring for volatile config and call-bound snapshots', () => {
     const result = await execute(ctx, 'safe_delete', args, exec)
     expect(result.ok).toBe(false)
     expect(result.error).toMatch(/root|snapshot|approval/i)
-    expect(await import('node:fs').then(({ readFileSync }) => readFileSync(join(outside, 'important.log'), 'utf8'))).toBe('outside')
+    expect(readFileSync(join(outside, 'important.log'), 'utf8')).toBe('outside')
   })
 })

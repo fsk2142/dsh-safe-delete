@@ -97,17 +97,6 @@ interface FieldSpec {
  * 速度差异保留一句极短的括注，因为它会让用户看到可感知的行为差异；
  * 至于"为什么这样设计"，README 的删除去向一节有完整说明。
  */
-const DESTINATION_FIELD: FieldSpec = {
-  key: 'deleteDestination',
-  label: 'destinationLabel',
-  hint: 'destinationHint',
-  kind: 'choice',
-  options: [
-    { value: 'safe-zone', label: 'destinationSafeZone' },
-    { value: 'recycle-bin', label: 'destinationRecycleBin' },
-  ],
-  fallback: 0,
-}
 
 
 /**
@@ -126,24 +115,6 @@ const DESTINATION_FIELD: FieldSpec = {
  * 现有安全区「消失」），后者属于核心安全语义（关掉拦截）。
  */
 const FIELDS: FieldSpec[] = [
-  {
-    key: 'retentionDays',
-    label: 'retentionDaysLabel',
-    /*
-     * 只留"填什么 + 边界"，机制说明交给 README（2026-11-06）。
-     * 原来的"到期移入系统回收站"是在设置页复述实现细节。
-     */
-    hint: 'retentionDaysHint',
-    /*
-     * 用 `number` 而不是新的 `'days'` 类型：天数本身就是整数、没有单位换算，
-     * `number` 分支的渲染（`String(current)`）和写回（原值）正好合适。
-     * 新加一种 kind 要改 9 处分支，没有必要。
-     */
-    kind: 'number',
-    min: 1,
-    max: 365,
-    fallback: 1,
-  },
   {
     key: 'confirmFileCount',
     label: 'confirmFileCountLabel',
@@ -464,13 +435,10 @@ export function SafeZoneSettings({
   const [saved, setSaved] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
   /** 「立即清理」进行中：防止连点产生多个重载。 */
-  const [cleaning, setCleaning] = useState(false)
   /** 「立即清理」已进入二次确认态：第一次点击只到这里。 */
-  const [confirmingClean, setConfirmingClean] = useState(false)
   /** 读到的修订号：宿主的并发围栏，写入必须带上它。 */
   const [revision, setRevision] = useState<number | undefined>(undefined)
   /** 清理二次确认的自动退避句柄；取消、重设与卸载都必须清除。 */
-  const cleanTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   /**
    * 写入在途的**同步**守卫。
    *
@@ -1177,202 +1145,6 @@ export function SafeZoneSettings({
    * 8 秒后自动退回：避免用户点了第一下就走开，下次回来看到的是「确定清理」，
    * 一不留神就真清了。
    */
-  const clearCleanTimer = useCallback((): void => {
-    if (cleanTimerRef.current !== undefined) {
-      clearTimeout(cleanTimerRef.current)
-      cleanTimerRef.current = undefined
-    }
-  }, [])
-
-  useEffect(() => clearCleanTimer, [clearCleanTimer])
-
-  const cancelClean = useCallback((): void => {
-    clearCleanTimer()
-    setConfirmingClean(false)
-  }, [clearCleanTimer])
-
-  const armClean = useCallback((): void => {
-    clearCleanTimer()
-    setConfirmingClean(true)
-    setMessage('')
-    const timer = setTimeout(() => {
-      if (cleanTimerRef.current !== timer) return
-      cleanTimerRef.current = undefined
-      setConfirmingClean(false)
-    }, 8000)
-    cleanTimerRef.current = timer
-  }, [clearCleanTimer])
-
-  /**
-   * `choice` 控件：点一下就把选中的值写进配置。
-   *
-   * 与「保存」按钮的区别：这是**单一枚举值**，没有草稿可编辑，立刻生效比
-   * 让用户再点一次保存更直接。写失败时把原因显示出来，不要静默吞掉。
-   */
-  const chooseValue = useCallback(
-    async (key: string, value: string): Promise<void> => {
-      const remote = dependencies?.remote ?? currentRemote()
-      if (form?.mutate === undefined && remote?.mutate === undefined) {
-        setMessage(t('saveUnavailable'))
-        return
-      }
-      if (savingRef.current) return
-      savingRef.current = true
-      setSaving(true)
-      setMessage('')
-      setSaved(false)
-      try {
-        const result = await mutateSettings(remote ?? {}, [{ op: 'set', path: [key], value }])
-        const unwrapped = form === undefined
-          ? unwrapRemote(result, t('hostRejected'))
-          : result === true
-            ? { ok: true as const, value: result }
-            : { ok: false as const, error: t('hostRejected') }
-        if (!unwrapped.ok) {
-          setMessage(t('saveFailed', { error: unwrapped.error }))
-          return
-        }
-        try {
-          const view = await readActiveView(remote)
-          if (view?.revision !== undefined) {
-            const next = view.revision
-            setRevision((prev) => Math.max(prev ?? next, next))
-          }
-        } catch {
-          /* 刷新 revision 失败不影响这次写入 */
-        }
-        setValues((prev) => ({ ...prev, [key]: value }))
-        setMessage(t('savedRestart'))
-        setSaved(true)
-      } catch (error) {
-        setMessage(t('saveFailed', { error: error instanceof Error ? error.message : String(error) }))
-      } finally {
-        savingRef.current = false
-        setSaving(false)
-      }
-    },
-    [dependencies?.remote, form, readActiveView, t, mutateSettings],
-  )
-
-
-  /**
-   * 渲染一个 `choice` 字段：并排按钮，点了立刻写配置。
-   *
-   * 抽成函数是因为它要在**保存按钮之后**再渲染一次（见 `DESTINATION_FIELD`
-   * 的注释：放进 FIELDS 会把 `querySelector('button')` 指到错的位置）。
-   */
-  const renderChoiceField = (spec: FieldSpec) => {
-    const chosenValue = String(unwrapVolatile(values[spec.key]) ?? '')
-    const selected = spec.options?.some((o) => o.value === chosenValue)
-      ? chosenValue
-      : (spec.options?.[0]?.value ?? '')
-    return (
-      <div
-        key={spec.key}
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '150px minmax(0, 1fr)',
-          columnGap: '16px',
-          rowGap: '6px',
-          alignItems: 'start',
-        }}
-      >
-        <span style={{ fontSize: '13px', lineHeight: '1.4' }}>{t(spec.label)}</span>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          <div style={{ display: 'flex', gap: '8px' }}>
-            {(spec.options ?? []).map((option) => {
-              const active = option.value === selected
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  disabled={saving || cleaning}
-                  onClick={() => void chooseValue(spec.key, option.value)}
-                  style={{
-                    padding: '6px 14px',
-                    fontSize: '13px',
-                    cursor: active ? 'default' : 'pointer',
-                    borderRadius: '6px',
-                    border: '1px solid var(--dsw-alias-border-primary, #ccc)',
-                    background: active
-                      ? 'var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #3355ff))'
-                      : 'transparent',
-                    color: active ? '#fff' : 'inherit',
-                    fontWeight: active ? 600 : 400,
-                  }}
-                >
-                  {t(option.label)}
-                </button>
-              )
-            })}
-          </div>
-          <span style={{ fontSize: '12px', opacity: 0.7, lineHeight: '1.5' }}>{t(spec.hint)}</span>
-        </div>
-      </div>
-    )
-  }
-
-  /**
-   * 「立即清理」：把安全区条目全部移入系统回收站。
-   *
-   * ## 实现方式
-   *
-   * 配置页没有"跑清理"的调用接口，所以借用宿主的**配置变更 → HMR 重载插件**通道：
-   * 把当前时间戳写进 `cleanRequestedAt`，插件重载时 `apply` 重跑、发现新时间戳就清理。
-   *
-   * 因此这里要做的只是**写一个数字**，真正的清理在宿主侧发生。
-   */
-  const runClean = useCallback(async (): Promise<void> => {
-    const activeRemote = dependencies?.remote ?? currentRemote()
-    if (form?.mutate === undefined && activeRemote?.mutate === undefined) {
-      setMessage(t('cleanUnavailable'))
-      return
-    }
-    // 清理也写同一个命名空间：与保存/去向共用同步守卫，避免旧 revision 竞争。
-    if (savingRef.current) return
-    savingRef.current = true
-    setCleaning(true)
-    setMessage('')
-    setSaved(false)
-    try {
-      // 用时间戳而不是布尔：连续两次点也能区分（同一个值写两次不会触发变更）。
-      const stamp = Date.now()
-      const result = await mutateSettings(activeRemote ?? {}, [{ op: 'set', path: ['cleanRequestedAt'], value: stamp }])
-      const unwrapped = form === undefined
-        ? unwrapRemote(result, t('hostRejected'))
-        : result === true
-          ? { ok: true as const, value: result }
-          : { ok: false as const, error: t('hostRejected') }
-      if (!unwrapped.ok) {
-        setMessage(t('cleanFailed', { error: unwrapped.error }))
-        return
-      }
-      // 刷新 revision，避免下一次保存撞上冲突。
-      try {
-        const view = await readActiveView(activeRemote)
-        if (view?.revision !== undefined) {
-          const next = view.revision
-          setRevision((prev) => Math.max(prev ?? next, next))
-        }
-      } catch {
-        /* revision 刷新失败不影响清理已触发 */
-      }
-      setMessage(t('cleanSubmitted'))
-      setSaved(true)
-    } catch (error) {
-      setMessage(t('cleanFailed', { error: error instanceof Error ? error.message : String(error) }))
-    } finally {
-      savingRef.current = false
-      setCleaning(false)
-      // 无论成功失败都退出确认态：成功了界面会随插件重载刷新，失败则让用户
-      // 重新走一遍确认，而不是停在那里、再点一下就又发一次请求。
-      clearCleanTimer()
-      setConfirmingClean(false)
-    }
-  }, [cleaning, clearCleanTimer, dependencies?.remote, form, readActiveView, revision, t, mutateSettings])
-
-  /**
-   * 状态卡片：加载中/出错也用同一套容器，避免布局跳动。 */
   const statusCard = (body: ReactElement): ReactElement => (
     <section
       style={{
@@ -1668,123 +1440,6 @@ export function SafeZoneSettings({
         测试就会点到「放入安全区」。放在保存之后既不动那些测试的前提，
         也让这组开关紧邻「保存」——点一下立刻生效，不需要再按保存。
       */}
-      <section style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-        {renderChoiceField(DESTINATION_FIELD)}
-      </section>
-
-      {/*
-        「立即清理」单独一块，放在最下方。
-
-        ## 为什么用分隔设计
-
-        它**不受上方任何配置影响**：按下去就是把安全区现有条目全部移入回收站，
-        不看保留期、也不看容量上限。因此不该跟"保存"并排——那会让人以为它保存
-        当前表单。独立成块 + 一行说明，语义才清楚。
-
-        ## 它怎么真正执行
-
-        配置页拿不到"跑清理"的调用接口（`tools` 没有 remote，`commands/execute`
-        和 `terminal/*` 都要 agentId）。走宿主的**配置变更 → HMR 重载插件**通道：
-        把时间戳写进 `cleanRequestedAt`，插件重载时 `apply` 重跑并执行清理。
-
-        代价是点一次会让插件重载（工具短暂不可用），对手动清理这种低频操作可接受。
-      */}
-      <div
-        style={{
-          borderTop: '1px solid var(--dsw-alias-border-l2, #d9dee8)',
-          paddingTop: '12px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '6px',
-        }}
-      >
-        {/*
-          二次确认：第一次点击只把按钮切成"确认"状态，再点一次才真的执行。
-
-          为什么用同按钮切换而不是弹窗：
-            - 弹窗在配置页这种轻量场景里太重，而且宿主的模态层不归插件管；
-            - 两段式按钮的意图很明确（"你确定吗？"写在按钮上），不会误点。
-
-          确认状态在以下情况自动撤销：点"取消"、切换配置项、或 8 秒内没再点。
-          最后一条避免用户离开后按钮一直停在"确认"，下次回来误触。
-        */}
-        {/* 确定要清空安全区？确认态提供“确定清理”与“取消”。 */}
-        {confirmingClean ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <span
-              aria-live="polite"
-              style={{
-                fontSize: '13px',
-                fontWeight: 500,
-                color: 'var(--dsw-alias-state-warn-primary, #b45309)',
-              }}
-            >
-              {t('cleanConfirmPrompt')}
-            </span>
-            <button
-              type="button"
-              onClick={() => void runClean()}
-              disabled={cleaning}
-              style={{
-                padding: '6px 16px',
-                borderRadius: 'var(--dsw-radius-md, 8px)',
-                border: 'none',
-                cursor: cleaning ? 'default' : 'pointer',
-                background: 'var(--dsw-alias-state-error-primary, #d33)',
-                color: '#fff',
-                font: 'inherit',
-                fontSize: '13px',
-                fontWeight: 500,
-                opacity: cleaning ? 0.6 : 1,
-              }}
-            >
-              {cleaning ? t('cleaning') : t('cleanConfirm')}
-            </button>
-            <button
-              type="button"
-              onClick={cancelClean}
-              disabled={cleaning}
-              style={{
-                padding: '6px 16px',
-                borderRadius: 'var(--dsw-radius-md, 8px)',
-                border: '1px solid var(--dsw-alias-border-l3, #d6dde8)',
-                cursor: cleaning ? 'default' : 'pointer',
-                background: 'transparent',
-                color: 'var(--dsw-alias-label-primary, inherit)',
-                font: 'inherit',
-                fontSize: '13px',
-                opacity: cleaning ? 0.6 : 1,
-              }}
-            >
-              {t('cancel')}
-            </button>
-          </div>
-        ) : (
-          // 立即清理安全区：与保存分块，避免被读成另一个保存动作。
-          <button
-            type="button"
-            onClick={() => armClean()}
-            disabled={status !== 'ready' || cleaning}
-            style={{
-              alignSelf: 'flex-start',
-              padding: '6px 18px',
-              borderRadius: 'var(--dsw-radius-md, 8px)',
-              border: '1px solid var(--dsw-alias-border-l3, #d6dde8)',
-              cursor: status !== 'ready' || cleaning ? 'default' : 'pointer',
-              background: 'transparent',
-              color: 'var(--dsw-alias-label-primary, inherit)',
-              font: 'inherit',
-              fontSize: '13px',
-              opacity: status !== 'ready' || cleaning ? 0.55 : 1,
-            }}
-          >
-            {t('cleanNow')}
-          </button>
-        )}
-        <span style={{ fontSize: '12px', lineHeight: '1.45', color: 'var(--dsw-alias-label-caption, #8a94a6)' }}>
-          {t('cleanHint')}
-        </span>
-      </div>
     </div>
   )
 }

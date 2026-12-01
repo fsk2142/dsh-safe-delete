@@ -1,10 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 
-vi.mock('../src/cleanup', async () => {
-  const actual = await vi.importActual<typeof import('../src/cleanup')>('../src/cleanup')
-  return { ...actual, requestCleanup: vi.fn(async () => ({ started: true })) }
-})
-
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -28,6 +23,8 @@ function setup(over: Partial<ToolDeps> = {}) {
     retentionDays: 1,
     autoPrune: false,
     requestApproval: async () => 'allowed-once',
+    recyclerMany: (paths) => ({ ok: true, recycled: paths.length, succeededPaths: [...paths] }),
+    permanentDeleteRisk: { status: 'safe', risky: false },
     ...over,
   })
   return {
@@ -36,31 +33,26 @@ function setup(over: Partial<ToolDeps> = {}) {
     state,
     tools,
     safeDelete: tools.find((tool) => tool.name === 'safe_delete')!,
-    status: tools.find((tool) => tool.name === 'safe_zone_status')!,
+    status: tools.find((tool) => tool.name === 'safe_delete_status')!,
   }
 }
 
 describe('ToolDeps volatile getters', () => {
   it('resolves destination and retention getters for description and execution after creation', async () => {
-    let destination: 'safe-zone' | 'recycle-bin' = 'safe-zone'
     let retentionDays = 1
     const { safeDelete, work } = setup({
-      destination: () => destination,
       retentionDays: () => retentionDays,
+      recyclerMany: (paths) => ({ ok: true, recycled: paths.length, succeededPaths: [...paths] }),
       permanentDeleteRisk: { status: 'safe', risky: false },
-      recyclerMany: () => ({ ok: true, recycled: 1 }),
     })
 
-    expect(safeDelete.description).toContain('safe zone')
+    expect(safeDelete.description).toContain('system recycle bin')
     const safeFile = join(work, 'safe.txt')
     writeFileSync(safeFile, 'x')
     const safeResult = await safeDelete.execute({ path: safeFile })
     expect(safeResult.ok, safeResult.error).toBe(true)
-    expect(safeResult.text).toContain('(1d)')
 
-    destination = 'recycle-bin'
     retentionDays = 9
-    expect(safeDelete.description).toContain('system recycle bin')
     const recycledFile = join(work, 'recycled.txt')
     writeFileSync(recycledFile, 'x')
     const result = await safeDelete.execute({ path: recycledFile })
@@ -110,29 +102,21 @@ describe('ToolDeps volatile getters', () => {
   })
 
   it('resolves status getters each time the same tool instance is used', async () => {
-    let retentionDays = 2
-    let autoPrune = true
     let confirmFileCount = 0
     let confirmBytes = 0
     const { status } = setup({
-      retentionDays: () => retentionDays,
-      autoPrune: () => autoPrune,
       confirmFileCount: () => confirmFileCount,
       confirmBytes: () => confirmBytes,
     })
 
     const first = await status.execute({})
-    retentionDays = 8
-    autoPrune = false
     confirmFileCount = 3
     confirmBytes = 4096
     const second = await status.execute({})
 
-    expect(first.text).toContain('retention: 2d')
-    expect(first.text).toContain('auto prune: on')
-    expect(second.text).toContain('retention: 8d')
-    expect(second.text).toContain('auto prune: off (manual only)')
-    expect(second.text).toContain('3 entries')
-    expect(second.text).toContain('4.0 KB')
+    expect(first.text).toContain('confirmFileCount: disabled')
+    expect(first.text).toContain('confirmBytes: disabled')
+    expect(second.text).toContain('confirmFileCount: 3')
+    expect(second.text).toContain('confirmBytes: 4.0 KB')
   })
 })

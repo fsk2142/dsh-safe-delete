@@ -6,11 +6,10 @@
 
 ## 1. 工具名冲突
 
-本插件注册 6 个工具：
+本插件注册 4 个工具：
 
 ```
-safe_delete  safe_zone_list  safe_zone_restore
-safe_zone_status  safe_zone_check  safe_zone_journal
+safe_delete  safe_delete_status  safe_delete_check  safe_delete_journal
 ```
 
 重名会让宿主拒绝注册或覆盖。脚本比对 profile 里其他插件的源码（去注释后匹配
@@ -63,20 +62,22 @@ return askUser(exec, decision.reason)
 
 ## 3. 斜杠命令
 
-`/safe-delete` 未被其他插件占用。子命令 `list` / `restore` / `clean` /
-`config` / `status` 都在 `commands.ts` 里实现。
+`/safe-delete` 未被其他插件占用。子命令 `status` / `config` 在 `commands.ts` 里实现；
+`list` / `restore` / `clean` 随 v3.0.0 移除安全区一并删除。
 
 ## 4. 配置兼容
 
 profile 的 `cordis.patch.yml` 里本插件条目可能残留**已删除**的字段。实测：
 
 ```
-配置: maxBytes, pruneAtPercent, autoPruneIntervalMs   ← 已从 schema 移除
-      confirmFileCount, confirmBytes, cleanRequestedAt  ← 有效
+配置: maxBytes, pruneAtPercent, autoPruneIntervalMs  ← v2.x 已移除
+      retentionDays, deleteDestination, cleanRequestedAt  ← v3.0.0 移除
+      stateDir, confirmFileCount, confirmBytes,
+      blockShellDeletes, blockProtectedWrites  ← 仍然有效
 ```
 
 **schemastery 对未知键是宽容的**：不抛错、且会原样保留。所以这不是崩溃风险，
-但属于脏数据，建议删掉这三行。
+但属于脏数据，建议删掉。
 
 ## 崩溃风险评估结论
 

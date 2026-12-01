@@ -13,7 +13,7 @@
  * @module dsh-safe-delete/delete-core
  */
 
-import { lstatSync, statfsSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
 import { appendAudit } from './audit'
@@ -28,14 +28,14 @@ import {
   type ClassifyEnv,
 } from './classify'
 import { describeTarget, measureTreeBounded } from './describe'
-import { moveToSafeZone } from './store'
 import {
   assessQuota,
+  moveToSystemRecycleBin,
   recycleManyToSystemBin,
   type PermanentDeleteRisk,
   type RecycleManyOutcome,
 } from './recycle'
-import type { BoundedMeasure, Classification, DeleteExecutionSnapshot, DeleteTargetSnapshot, TargetDescription, TrashEntry } from './types'
+import type { BoundedMeasure, Classification, DeleteExecutionSnapshot, DeleteTargetSnapshot, TargetDescription } from './types'
 
 /** 删除请求。 */
 export interface DeleteRequest {
@@ -51,7 +51,7 @@ export interface DeleteRequest {
 export interface DeleteContext {
   stateDir: string
   env: ClassifyEnv
-  retentionDays: number
+  retentionDays?: number
   /** 单次删除的条目数阈值；`0` 表示关闭。 */
   confirmFileCount: number
   /** 单次删除的字节数阈值；`0` 表示关闭。 */
@@ -109,7 +109,6 @@ export interface DeleteContext {
   /** 当前时间（测试可注入）。 */
   now: () => number
   /** 移入安全区之后的清理钩子（可选）。 */
-  afterMove?: () => Promise<TrashEntry[]>
   /**
    * `pre-execute` 为本次调用留下的审批快照。
    *
@@ -258,32 +257,22 @@ export async function approveRecycleRisk(ctx: DeleteContext, reason: string): Pr
 
 /** 删除结果。 */
 export type DeleteResult =
-  | { ok: true; kind: 'preview'; target: string; description: TargetDescription; gate: GateDecision }
-  | { ok: false; error: string; target?: string }
   | {
       ok: true
-      kind: 'moved'
+      kind: 'preview'
       target: string
-      entry: TrashEntry
       description: TargetDescription
       gate: GateDecision
-      pruned: TrashEntry[]
     }
   | {
-      /**
-       * 直接送进了系统回收站。
-       *
-       * 没有 `entry`：安全区索引里没有它的记录，取回要用系统回收站，
-       * 而不是 `safe_zone_restore`。
-       */
       ok: true
       kind: 'recycled'
       target: string
       description: TargetDescription
       gate: GateDecision
     }
+  | { ok: false; target?: string; error: string }
 
-/** 驱动盘根判定。 */
 export function isDriveRoot(p: string): boolean {
   const resolved = path.resolve(p)
   return path.parse(resolved).root === resolved
@@ -360,147 +349,6 @@ export function decideGate(
  *
  * 所以动手之前就要把这两件事说清楚。
  */
-export interface SpaceForecastContext {
-  stateDir: string
-  crossVolumeCopy?: boolean
-  /** 卷身份读取器；跟随 symlink，POSIX 的 `st_dev` 即挂载点身份。 */
-  statSync?: (target: string) => { dev: number }
-  /** 旧注入名兼容；`statSync` 存在时优先使用。 */
-  lstatSync?: (target: string) => { dev: number }
-  /** 文件系统容量读取器（测试可注入）。 */
-  statfsSync?: (target: string) => { bavail: number; bsize: number }
-}
-
-export interface SpaceForecast {
-  /** 源与安全区是否真的在不同卷上（按盘符/挂载点判断，不看开关）。 */
-  crossesVolumes: boolean
-  /** 跨卷时需要复制过去的字节数（同卷为 0，因为 rename 不占额外空间）。 */
-  copyBytes: number
-  /** 安全区所在卷的剩余空间；`undefined` 表示取不到。 */
-  freeBytes?: number
-  /** 跨卷复制会不会写不下。 */
-  copyWillNotFit: boolean
-  /** 跨卷但没开 crossVolumeCopy —— 这次删除会被策略直接拒绝。 */
-  blockedByPolicy: boolean
-}
-
-/**
- * 估算这次删除的**跨卷**后果。
- *
- * 只关心一件事：跨盘复制会不会把安全区所在盘写满。容量上限已移除，
- * 所以这里不再有"会不会撑爆安全区"的判定。
- *
- * 任何一项取不到（磁盘信息不可用）都**不阻断删除** —— 预估只是用来提示，
- * 不是权限判定。宁可少提示一句，也不该因为读不到磁盘信息就拒绝删除。
- *
- * @param description 目标描述（大小）。
- * @param ctx 删除上下文。
- * @param target 源路径（用于判断卷）。
- * @returns 预估结果。
- */
-export async function forecastSpace(
-  description: TargetDescription,
-  ctx: SpaceForecastContext,
-  target: string,
-): Promise<SpaceForecast> {
-  /*
-   * 是否**真的**跨卷，优先比较两侧设备/挂载身份；读不到时才回退到卷根判断。
-   * 开关本身不参与跨卷判定。
-   *
-   * 开关只表示"允许在需要时复制"，不表示这次就需要：源和安全区同盘时，
-   * 即使开关打开也是 rename，一个字节都不复制。按开关判断会误报
-   * "将占用 X GB"，而实际根本没占用 —— 假警报比不报更糟。
-   */
-  const readIdentity = ctx.statSync ?? ctx.lstatSync ?? statSync
-  const deviceOf = (value: string): number | undefined => {
-    try {
-      const dev = readIdentity(value).dev
-      return Number.isFinite(dev) ? dev : undefined
-    } catch {
-      return undefined
-    }
-  }
-  const stateIdentity = (): { dev: number; path: string } | undefined => {
-    let current = ctx.stateDir
-    for (;;) {
-      const dev = deviceOf(current)
-      if (dev !== undefined) return { dev, path: current }
-      const absolute = path.resolve(current)
-      const parent = path.dirname(absolute)
-      if (parent === absolute) return undefined
-      current = parent
-    }
-  }
-  const sourceDevice = deviceOf(target)
-  const state = stateIdentity()
-  const stateDevice = state?.dev
-  const rootOf = (value: string): string => {
-    const windowsPath = /^[A-Za-z]:[\\\\/]/.test(value) || value.startsWith('\\\\\\\\')
-    const root = windowsPath ? path.win32.parse(value).root : path.parse(path.resolve(value)).root
-    return root.toLowerCase()
-  }
-  const crossesVolumes = sourceDevice !== undefined && stateDevice !== undefined
-    ? sourceDevice !== stateDevice
-    : rootOf(target) !== rootOf(ctx.stateDir)
-
-  const copyBytes = crossesVolumes ? description.bytes : 0
-  let freeBytes: number | undefined
-  if (crossesVolumes) {
-    try {
-      const stat = (ctx.statfsSync ?? statfsSync)(state?.path ?? path.resolve(ctx.stateDir))
-      freeBytes = stat.bavail * stat.bsize
-    } catch {
-      /* statfs 在某些文件系统/平台不可用，取不到就当作未知 */
-    }
-  }
-  const copyWillNotFit = copyBytes > 0 && freeBytes !== undefined && copyBytes > freeBytes
-
-  return {
-    crossesVolumes,
-    copyBytes,
-    ...(freeBytes === undefined ? {} : { freeBytes }),
-    copyWillNotFit,
-    /** 跨盘但用户没开 crossVolumeCopy：这次删除会被直接拒绝。 */
-    blockedByPolicy: crossesVolumes && ctx.crossVolumeCopy !== true,
-  }
-}
-
-/**
- * 把跨卷风险写成给人看的说明。没有风险时返回空数组。
- *
- * 容量相关的提示已随容量层一起移除 —— 安全区不再有上限，
- * 因此不存在"会不会撑爆"这回事。这里只剩跨盘复制这一项。
- *
- * @param forecast 预估结果。
- * @returns 风险条目，可能为空。
- */
-export function describeSpaceRisks(forecast: SpaceForecast): string[] {
-  const risks: string[] = []
-  if (forecast.copyWillNotFit) {
-    const free = forecast.freeBytes === undefined ? 'less than needed' : humanBytes(forecast.freeBytes)
-    risks.push(
-      `this crosses volumes, so ${humanBytes(forecast.copyBytes)} will be copied onto the safe zone's disk ` +
-        `(only ${free} free). Move the safe zone to the source volume, or free space first.`,
-    )
-  } else if (forecast.copyBytes > 0) {
-    // 不会写不下，但也要告诉用户"这会占目标盘空间" —— 清理到回收站并不会还回来。
-    risks.push(
-      `this crosses volumes, so ${humanBytes(forecast.copyBytes)} will be copied onto the safe zone's disk ` +
-        `and stays there until the entry expires. Pruning to the recycle bin does not free it (same-volume rename).`,
-    )
-  }
-  if (forecast.blockedByPolicy) {
-    // 跨盘且未开 crossVolumeCopy：moveToSafeZone 会直接抛 EXDEV。
-    // 与其让用户撞到一条报错，不如在确认卡里就说清两条出路。
-    risks.push(
-      'this crosses volumes and crossVolumeCopy is off, so the move will be refused. ' +
-        'Either move the safe zone onto the source volume, or enable crossVolumeCopy to accept a real copy.',
-    )
-  }
-  return risks
-}
-
-
 /**
  * 执行一次删除。
  *
@@ -532,22 +380,9 @@ export async function deletePath(request: DeleteRequest, ctx: DeleteContext): Pr
    * 回收站模式跳过目录的全树统计（`stats: false`）：那是删除路径上唯一
    * 与文件数成正比的成本，而该模式不做按大小的确认，也不需要那两个数字。
    */
-  const recycleMode = normalizeDestination(ctx.destination) === 'recycle-bin'
-  const description = describeTarget(target, recycleMode ? { stats: false } : {})
-  /*
-   * ## 回收站模式下两个阈值都失效（2026-11-04 自检）
-   *
-   * 用户明确选了「不统计换速度」，而这两个阈值依赖统计结果。目录的
-   * `fileCount` 是 0 时阈值自然不触发，但**单文件**的 `bytes` 是真实值 ——
-   * 于是删一个大文件仍会问「超过大小上限」，与约定不符。
-   *
-   * 传 0 等于关闭这两个阈值；`classifyPath` 的保护区判定不受影响。
-   */
-  const gate = decideGate(
-    target,
-    description,
-    recycleMode ? { ...ctx, confirmFileCount: 0, confirmBytes: 0 } : ctx,
-  )
+  const needsStats = request.preview === true || ctx.confirmFileCount > 0 || ctx.confirmBytes > 0
+  const description = describeTarget(target, needsStats ? {} : { stats: false })
+  const gate = decideGate(target, description, ctx)
 
   if (ctx.executionSnapshot !== undefined && !ctx.executionSnapshot.pattern) {
     const expected = ctx.executionSnapshot.targets.find((entry) => entry.target === target)
@@ -556,238 +391,94 @@ export async function deletePath(request: DeleteRequest, ctx: DeleteContext): Pr
     if (changed !== undefined) return { ok: false, target, error: changed }
   }
 
-  // 4. 预览：只说不做。
   if (request.preview === true) {
     return { ok: true, kind: 'preview', target, description, gate }
   }
 
-  /*
-   * 5. 空间后果评估。
-   *
-   * 单盘和多盘各有一次"承诺与实际不符"的机会：
-   *
-   *   - 安全区放不下：条目进去后立刻被容量清理踢进回收站，但输出仍写
-   *     「7 天可恢复」；
-   *   - 跨盘复制：源在 D、安全区在 C 时会真的复制一份到 C，把系统盘吃掉；
-   *     而清理到回收站只是同卷 rename，不会还回来。
-   *
-   * 关键设计：**不为此额外弹一次审批**。它只并入下面那一次确认，
-   * 或者在没有其它风险时也不打扰 —— 用户明确要求"除非超限或有预警，别随时弹"。
-   */
-  /*
-   * ## 回收站模式不做空间预估（2026-11-04 审查 Important-6）
-   *
-   * 空间预估回答的是「搬进安全区会不会放不下」。回收站模式**不搬进安全区**，
-   * 于是这个判断全是假的：stateDir 在 C、目标在 D 时 `blockedByPolicy` 为真，
-   * 每条删除都会多问一次「这次移动会被拒绝」—— 而实际什么都没移动。
-   *
-   * 回收站模式因此跳过整段预估与风险提示。
-   */
-  const forecast = recycleMode
-    ? undefined
-    : await forecastSpace(
-        description,
-        {
-          stateDir: ctx.stateDir,
-          ...(ctx.crossVolumeCopy === true ? { crossVolumeCopy: true } : {}),
-        },
-        target,
-      )
-  const risks = forecast === undefined ? [] : describeSpaceRisks(forecast)
-
-  /*
-   * 只有"目标盘真的放不下"才**拒绝**；其余风险只是告知，随确认卡一起给出。
-   *
-   * 判断必须用结构化字段（`forecast.copyWillNotFit`），不能去匹配文案里的
-   * 关键词 —— 那会在改一句话之后悄悄失效。
-   */
-  if (forecast?.copyWillNotFit === true) {
-    const free = forecast.freeBytes === undefined ? 'less than needed' : humanBytes(forecast.freeBytes)
-    return {
-      ok: false,
-      target,
-      error:
-        `not enough free space on the safe zone's volume: need ${humanBytes(forecast.copyBytes)}, ` +
-        `only ${free} free. Move the safe zone onto the source volume, or free space first`,
-    }
-  }
-
-  // 6. 需要人确认时问一次（危险路径 / 超阈值 / 空间风险，合并成一次）。
+  const risks: string[] = []
   if (gate.needsApproval || risks.length > 0) {
-    const base = describeApprovalRequest(target, description, gate, ctx.retentionDays)
-    const text = risks.length === 0 ? base : `${base}\n\nSpace warning:\n- ${risks.join('\n- ')}`
-    const outcome = await approveGate(ctx, text)
+    const base = describeApprovalRequest(target, description, gate, ctx.retentionDays ?? 0)
+    const outcome = await approveGate(ctx, base)
     if (outcome !== 'allowed-once') {
       return { ok: false, target, error: approvalFailureText(outcome, target, ctx.executionSnapshot !== undefined) }
     }
   }
 
-  // 7. 移入安全区。
-  /*
-   * 理由先收进安全长度再落盘 —— 它会进索引与审计各一份，而索引每次读写都是
-   * 全量的（见 `boundReason` 的注释）。
-   */
   const reason = boundReason(request.reason)
-
-  /*
-   * ## 目的地分支（2026-11-04）
-   *
-   * 回收站模式：直接把**真实路径**交给系统回收站，不建安全区条目 ——
-   * 因此回收站里记录的是原位置，还原能回到删除的地方。
-   *
-   * 两条硬规则：
-   *   1. 检测到「删除会被永久执行」时**先问人**，不同意就整个放弃；
-   *   2. 回收失败**回落安全区**，绝不静默永久删除。
-   */
-  if (normalizeDestination(ctx.destination) === 'recycle-bin') {
-    /*
-     * ## 策略三态（2026-11-05 第二轮复审 R02）
-     *
-     * 旧代码只认 `risky === true`。而 `risky: false` 既可能是"确认没关回收站"，
-     * 也可能是"注册表读不到"——后者被并进 false 之后，"问不到"就变成了"不用问"。
-     * 现在 `unknown` 也走审批。
-     */
-    const policy = permanentRiskOf(ctx)
-    const permStatus =
-      policy?.status ?? (policy?.risky === true ? 'risky' : 'safe')
-    if (permStatus !== 'safe') {
-      const outcome = await approveRecycleRisk(ctx,
-        `This delete will PERMANENTLY remove ${target} — the recycle bin is not in effect.\n\n` +
-          `Reason: ${policy?.reason ?? 'the system is configured to delete permanently'}\n\n` +
-          `Approve only if you accept that the data cannot be recovered.`,
-      )
-      if (outcome !== 'allowed-once') {
-        return { ok: false, target, error: approvalFailureText(outcome, target, ctx.executionSnapshot !== undefined) }
-      }
+  const policy = permanentRiskOf(ctx)
+  const permStatus = policy?.status ?? (policy?.risky === true ? 'risky' : 'safe')
+  if (permStatus !== 'safe') {
+    const outcome = await approveRecycleRisk(
+      ctx,
+      `This delete will PERMANENTLY remove ${target} — the recycle bin is not in effect.\n\n` +
+        `Reason: ${policy?.reason ?? 'the system is configured to delete permanently'}\n\n` +
+        `Approve only if you accept that the data cannot be recovered.`,
+    )
+    if (outcome !== 'allowed-once') {
+      return { ok: false, target, error: approvalFailureText(outcome, target, ctx.executionSnapshot !== undefined) }
     }
+  }
 
-    /*
-     * 单文件超过回收站上限时 Windows 会**永久删除并返回成功**（Important-9）。
-     *
-     * ## 目录按 unknown 处理（2026-11-05 第二轮复审 R01）
-     *
-     * 回收站模式跳过目录的全树统计，`description.bytes` 只是**顶层**的
-     * `shallowBytes` 下界。旧代码只对 `isDirectory === false` 判配额，
-     * 于是「顶层什么都没有、嵌套深处 20 GB」的目录得到 `bytes = 0` →
-     * 判定为无风险 → 静默送进回收站，可能被永久删除。
-     *
-     * 现在目录也判，并把「这只是下界」告诉判定函数：下界已超 → 确定超限；
-     * 下界没超 → **unknown**，同样要问。目录的完整大小在此模式下刻意不测，
-     * 所以"不知道"才是诚实的答案。
-     */
-    const isDir = description.isDirectory === true
-    /*
-     * 目录在回收站模式下只有顶层大小，是个**下界**。
-     *
-     * 下界不足时补一次有界早退枚举 —— 默认就做，不要求调用方记得传：
-     * 「选了回收站就必须真的进回收站」是配置承诺，不能因为某个调用方漏传
-     * 一个可选字段就退回「一律要审批」（终端的审批通道恒拒绝，那等于删不掉）。
-     */
-    /*
-     * **每次调用**造一个新预算（2026-11-10 复审 D04）：带状态的闭包会
-     * 在创建 1.5 秒后永久失效，而这个入口在每个通道上都会被反复调用。
-     */
-    const measure =
-      ctx.makeMeasureBounded?.() ??
-      ((t: string, limitBytes: number): BoundedMeasure => measureTreeBounded(t, limitBytes))
-    const quota = assessQuota(description.bytes, {
-      ...(isDir ? { sizeIsLowerBound: true } : {}),
-      ...(isDir ? { measureBounded: (limitBytes: number) => measure(target, limitBytes) } : {}),
-    })
-    if (quota.status !== 'within') {
-      const outcome = await approveRecycleRisk(ctx,
-        `This delete may PERMANENTLY remove ${target} — ${quota.reason}.\n\n` +
-          `Approve only if you accept that the data cannot be recovered.`,
-      )
-      if (outcome !== 'allowed-once') {
-        return { ok: false, target, error: approvalFailureText(outcome, target, ctx.executionSnapshot !== undefined) }
-      }
+  const isDir = description.isDirectory === true
+  const measure =
+    ctx.makeMeasureBounded?.() ??
+    ((t: string, limitBytes: number): BoundedMeasure => measureTreeBounded(t, limitBytes))
+  const quota = assessQuota(description.bytes, {
+    ...(isDir && (description.statsOmitted === true || description.truncated) ? { sizeIsLowerBound: true } : {}),
+    ...(isDir ? { measureBounded: (limitBytes: number) => measure(target, limitBytes) } : {}),
+  })
+  if (quota.status !== 'within') {
+    const outcome = await approveRecycleRisk(
+      ctx,
+      `This delete may PERMANENTLY remove ${target} — ${quota.reason}.\n\n` +
+        `Approve only if you accept that the data cannot be recovered.`,
+    )
+    if (outcome !== 'allowed-once') {
+      return { ok: false, target, error: approvalFailureText(outcome, target, ctx.executionSnapshot !== undefined) }
     }
+  }
 
-    const recycler = ctx.recycler ?? recycleManyToSystemBin
-    const changedBeforeRecycle = verifyExecutionTarget(ctx, target, description)
-    if (changedBeforeRecycle !== undefined) return { ok: false, target, error: changedBeforeRecycle }
-    const recycled = await recycler([target])
-    /*
-     * ## `ok` 是批级汇总，不能当成「这一条进去了」（2026-11-05 复审 A05/A06）
-     *
-     * 回收站实现允许部分完成：`{ ok: true, recycled: 0, failedPaths: [target] }`
-     * 是合法返回（Shell 报了错，但没有任何条目真的移走）。旧代码只看 `ok`，
-     * 于是这条删除被记成「已进回收站」并返回 `kind: 'recycled'` ——
-     * 文件其实还在原地，用户却被告知去回收站取回。
-     *
-     * 判据按可信度从高到低：
-     *   1. 有逐条成功清单 → 必须**包含** target；
-     *   2. 没有清单但有失败清单 → target 不在失败清单里才算成功；
-     *   3. 两者都没有（老实现 / 测试替身）→ 退化为 `ok && recycled > 0`。
-     */
-    const succeeded = recycled.succeededPaths
-    const failed = recycled.failedPaths
-    const reallyRecycled =
-      succeeded !== undefined
-        ? succeeded.includes(target)
-        : recycled.ok &&
-          (failed !== undefined
-            ? !failed.includes(target)
-            : recycled.recycled > 0)
+  const changedBeforeRecycle = verifyExecutionTarget(ctx, target, description)
+  if (changedBeforeRecycle !== undefined) return { ok: false, target, error: changedBeforeRecycle }
 
-    if (reallyRecycled) {
-      appendAudit(ctx.stateDir, {
-        event: 'delete',
-        target,
-        tool: 'safe_delete',
-        detail: `destination=recycle-bin cls=${gate.classification}${reason === undefined ? '' : ` reason=${reason}`}`,
-      })
-      return { ok: true, kind: 'recycled', target, description, gate }
-    }
+  const recycler = ctx.recycler ?? recycleManyToSystemBin
+  let recycled = await recycler([target])
+  if (!recycled.ok && recycled.unsupported === true && ctx.recycler === undefined) {
+    const single = moveToSystemRecycleBin(target)
+    recycled = single.ok
+      ? { ok: true, recycled: 1, succeededPaths: [target] }
+      : { ok: false, recycled: 0, failedPaths: [target], reason: single.reason ?? 'recycle failed' }
+  }
 
-    /*
-     * 回落：回收站不可用（熔断 / 平台不支持 / 本次失败）。
-     *
-     * 审计里记下原因，这样用户能看到「本想进回收站，结果进了安全区」。
-     */
+  const succeeded = recycled.succeededPaths
+  const failed = recycled.failedPaths
+  const reallyRecycled =
+    succeeded !== undefined
+      ? succeeded.includes(target)
+      : recycled.ok && (failed !== undefined ? !failed.includes(target) : recycled.recycled > 0)
+
+  if (reallyRecycled) {
     appendAudit(ctx.stateDir, {
       event: 'delete',
       target,
       tool: 'safe_delete',
-      detail: `destination=recycle-bin fell back to safe zone: ${
-        recycled.ok ? 'the shell did not confirm this path was recycled' : recycled.reason
-      }`,
+      detail: `destination=recycle-bin cls=${gate.classification}${reason === undefined ? '' : ` reason=${reason}`}`,
     })
+    return { ok: true, kind: 'recycled', target, description, gate }
   }
 
-  const changedBeforeMove = verifyExecutionTarget(ctx, target, description)
-  if (changedBeforeMove !== undefined) return { ok: false, target, error: changedBeforeMove }
-  const entry = await moveToSafeZone(ctx.stateDir, target, {
-    retentionDays: ctx.retentionDays,
-    now: ctx.now(),
-    ...(ctx.crossVolumeCopy === true ? { crossVolumeCopy: true } : {}),
-    ...(reason === undefined ? {} : { reason }),
-    /*
-     * 把已经算好的描述传下去：`stageInto` 就不必再遍历一遍整棵树。
-     *
-     * ## 但统计被跳过的那份不能传（2026-11-04 审查 Important-8）
-     *
-     * 回收站模式用的 `description` 里 `bytes`/`fileCount` 是 0（没数）。
-     * 一旦回落到安全区，条目就真的**进了**安全区 —— 此时把 0 写进索引，
-     * 状态页会显示「0 条目 0 B」，prune 与容量判断也会低估。
-     *
-     * 所以只有统计完整的描述才往下传；被跳过时让 `stageInto` 自己量。
-     */
-    ...(description.statsOmitted === true ? {} : { description }),
-  })
-
+  const failureDetail = recycled.ok ? 'the shell did not confirm this path was recycled' : recycled.reason
   appendAudit(ctx.stateDir, {
-    event: 'delete',
+    event: 'deny',
     target,
     tool: 'safe_delete',
-    detail: `id=${entry.id} cls=${gate.classification}${reason === undefined ? '' : ` reason=${reason}`}`,
+    detail: `destination=recycle-bin failed (file kept untouched): ${failureDetail}`,
   })
-
-  // 7. 顺带清理（时间 + 容量）。
-  const pruned = ctx.afterMove === undefined ? [] : await ctx.afterMove()
-
-  return { ok: true, kind: 'moved', target, entry, description, gate, pruned }
+  return {
+    ok: false,
+    target,
+    error: `recycle bin failed (file kept untouched, never permanently deleted): ${failureDetail}`,
+  }
 }
 
 /**
@@ -800,7 +491,7 @@ export function describeApprovalRequest(
   target: string,
   description: TargetDescription,
   gate: GateDecision,
-  retentionDays: number,
+  _retentionDays?: number,
 ): string {
   const size = description.isDirectory
     ? `Directory, ${description.fileCount} entries, ${description.bytes} bytes`
@@ -808,7 +499,7 @@ export function describeApprovalRequest(
   return (
     `Delete "${target}"? ${size}. ` +
     `Why this needs your OK: ${gate.reasons.join('; ')}. ` +
-    `It will be moved into the safe zone and can be restored for ${retentionDays} days.`
+    `It will be moved into the system recycle bin (restore from your OS Recycle Bin / Trash).`
   )
 }
 
@@ -958,7 +649,7 @@ function sizeText(d: TargetDescription): string {
 /** 把预览结论拼成人看的文本。 */
 export function describePreview(
   result: Extract<DeleteResult, { kind: 'preview' }>,
-  retentionDays: number,
+  retentionDays?: number,
   destination: DeleteDestination = 'safe-zone',
 ): string {
   const d = result.description
@@ -978,32 +669,6 @@ export function describePreview(
     (destination === 'recycle-bin'
       ? '\nwill go into the system recycle bin — restore from there; the safe zone will not track it'
       : `\nretention: ${retentionDays} days`)
-  )
-}
-
-/** 把移动结论拼成人看的文本。 */
-export function describeMoved(result: Extract<DeleteResult, { kind: 'moved' }>, retentionDays: number): string {
-  const d = result.description
-  // 输出是**按次**付费的，所以这里只保留模型真正会用到的信息：
-  //   - 移到哪、id 是什么（取回要用）
-  //   - 大小与条目数（让模型能向用户复述"删了多大"）
-  //   - 天数（而不是完整 ISO 时间戳：模型不会去算日期差，人也不看）
-  // 原来 id 打印了两次、时间戳带毫秒 ISO 串，压缩后信息不减。
-  //
-  // `id: <value>` 这个形状**不能改**：测试用 `/id:\s*(\S+)/` 提取它，模型也照着
-  // 这个格式复制 id 去调 safe_zone_restore。输出格式是隐含契约。
-  const top =
-    d.topEntries.length > 0
-      ? `\n  ${d.topEntries.slice(0, 10).join('\n  ')}${d.truncated ? moreText(d) : ''}`
-      : ''
-  const size = sizeText(d)
-  return (
-    `moved to safe zone: ${result.target}\n` +
-    `  id: ${result.entry.id}  ${size}${top}\n` +
-    `  restore: safe_zone_restore id=${result.entry.id} (${retentionDays}d)` +
-    (result.pruned.length > 0
-      ? `\n  pruned ${result.pruned.length} expired/over-cap entr${result.pruned.length === 1 ? 'y' : 'ies'}`
-      : '')
   )
 }
 
@@ -1078,4 +743,23 @@ export function hardRefusal(
     return `refusing to delete "${target}": it is the safe zone's own state directory`
   }
   return undefined
+}
+
+export interface LegacySafeZoneInfo {
+  exists: boolean
+  itemsDir: string
+  itemCount: number
+}
+
+/**
+ * 检测 v2.x 遗留的安全区目录（`<stateDir>/items/`），防止升级到 v3.0.0 纯回收站后静默遗忘旧数据。
+ */
+export function inspectLegacySafeZone(stateDir: string): LegacySafeZoneInfo {
+  const itemsDir = path.join(path.resolve(stateDir), 'items')
+  try {
+    const entries = readdirSync(itemsDir)
+    return { exists: entries.length > 0, itemsDir, itemCount: entries.length }
+  } catch {
+    return { exists: false, itemsDir, itemCount: 0 }
+  }
 }

@@ -53,9 +53,11 @@ const mutations = [
 
 let caught = 0
 let missed = 0
+let skipped = 0
 
 for (const m of mutations) {
   if (!original.includes(m.from)) {
+    skipped += 1
     console.log(`SKIP  ${m.label}  —— 找不到锚点文本`)
     continue
   }
@@ -63,10 +65,11 @@ for (const m of mutations) {
   writeFileSync(TARGET, mutated, 'utf8')
   let failed = false
   try {
-    execFileSync('npx', ['vitest', 'run', 'tests/delete-core.test.ts'], {
+    execFileSync('pnpm', ['exec', 'vitest', 'run', 'tests/delete-core.test.ts'], {
       stdio: 'pipe',
       encoding: 'utf8',
       timeout: 120_000,
+      shell: process.platform === 'win32',
     })
   } catch {
     failed = true
@@ -83,5 +86,5 @@ for (const m of mutations) {
 }
 
 writeFileSync(TARGET, original, 'utf8')
-console.log(`\n抓到 ${caught} 个，漏掉 ${missed} 个`)
-process.exitCode = missed === 0 ? 0 : 1
+console.log(`\n抓到 ${caught} 个，漏掉 ${missed} 个，跳过 ${skipped} 个`)
+process.exitCode = missed === 0 && skipped === 0 ? 0 : 1

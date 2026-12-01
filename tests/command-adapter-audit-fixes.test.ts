@@ -5,7 +5,6 @@ import { join } from 'node:path'
 
 import { runCommand, type CommandDeps } from '../src/commands'
 import { deletePath, type DeleteContext } from '../src/delete-core'
-import { listSafeZone } from '../src/store'
 import { scratchDir } from './support/tmpdir'
 
 function commandDeps(over: Partial<CommandDeps> = {}): CommandDeps {
@@ -70,8 +69,8 @@ describe('slash command path quoting', () => {
     }))
 
     expect(reply.kind, reply.text).toBe('success')
+    // v3 直接送系统回收站：文件不在原路径，且没有安全区索引可断言。
     expect(existsSync(file)).toBe(false)
-    expect(await listSafeZone(state)).toHaveLength(1)
   })
 })
 

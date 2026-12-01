@@ -1,10 +1,10 @@
 {
   "name": "dsh-safe-delete",
-  "version": "2.3.10",
+  "version": "3.0.0",
   "author": "fsk2142",
   "private": true,
   "type": "module",
-  "description": "Reversible deletion for DeepSeek Harness: shell deletes are intercepted, dangerous paths need in-UI approval, and deletions land in a safe zone you can restore.",
+  "description": "Reversible deletion for DeepSeek Harness: shell deletes are intercepted, dangerous paths need in-UI approval, and all deletions go directly to the system recycle bin.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,14 +21,6 @@
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
-    },
-    "./store": {
-      "types": "./lib/store.d.ts",
-      "default": "./lib/store.js"
-    },
-    "./prune": {
-      "types": "./lib/prune.d.ts",
-      "default": "./lib/prune.js"
     },
     "./tools": {
       "types": "./lib/tools.d.ts",

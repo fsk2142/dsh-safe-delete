@@ -36,7 +36,6 @@ pnpm gate                         # 12 项全跑
 | `privacy-history-baseline.json` | 历史扫描的**已接受命中**基线（精确到 SHA + 文件 + 规则；凭据不可入） |
 | `check-docs.mjs` | 文档与实现一致性 |
 | `mutation-check-core.mjs` | 变异检验 |
-| `where-is-safe-zone.mjs` | 安全区位置与所在卷 |
 | `render-icon.mjs` | 渲染图标预览 |
 
 ## 两套隐私扫描的分工

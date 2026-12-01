@@ -11,7 +11,7 @@ describe('apply', () => {
     const ctx = makeFakeCtx()
     apply(ctx as never, { stateDir: process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/dsd-test-state' })
     expect(ctx.registeredTools.map((t) => t.name)).toEqual(
-      expect.arrayContaining(['safe_delete', 'safe_zone_list', 'safe_zone_restore', 'safe_zone_status', 'safe_zone_check']),
+      expect.arrayContaining(['safe_delete', 'safe_delete_status', 'safe_delete_check', 'safe_delete_journal']),
     )
   })
 

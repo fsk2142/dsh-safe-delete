@@ -85,26 +85,23 @@ describe('settings form host localization', () => {
       })
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)) })
 
-      expect(container.textContent).toContain('Safe-zone settings')
-      expect(container.textContent).toContain('Safe-zone retention days')
-      expect(container.textContent).toContain('Delete destination')
-      expect(container.textContent).toContain('Move to safe zone')
-      expect(container.textContent).toContain('Send directly to Recycle Bin')
-      expect(container.textContent).toContain('Clear safe zone now')
+      expect(container.textContent).toContain('Safe Delete Settings')
+      expect(container.textContent).toContain('Confirm above entry count')
+      expect(container.textContent).toContain('Confirm above total size')
       expect(container.textContent).not.toMatch(/[\u3400-\u9fff]/)
       expect(container.querySelector<HTMLSelectElement>('select')?.getAttribute('aria-label'))
-        .toBe('Delete size confirmation unit')
+        .toBe('Confirm above total size unit')
 
-      const retention = container.querySelector<HTMLInputElement>('#dsd-retentionDays')!
+      const retention = container.querySelector<HTMLInputElement>('input')!
       await act(async () => {
         const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(retention), 'value')?.set
-        setter?.call(retention, '0')
+        setter?.call(retention, '-1')
         retention.dispatchEvent(new Event('input', { bubbles: true }))
         retention.dispatchEvent(new Event('change', { bubbles: true }))
       })
       const save = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Save')!
       await act(async () => { save.click() })
-      expect(container.textContent).toContain('Enter a value at or above the minimum')
+      expect(container.textContent).toContain('Enter a valid number')
       expect(container.textContent).not.toMatch(/[\u3400-\u9fff]/)
     } finally {
       await act(async () => { root.unmount() })

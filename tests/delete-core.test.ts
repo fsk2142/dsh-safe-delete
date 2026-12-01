@@ -4,7 +4,6 @@ import { join } from 'node:path'
 
 import { decideGate, deletePath, describeApprovalRequest, type DeleteContext } from '../src/delete-core'
 import { describeTarget } from '../src/describe'
-import { listSafeZone } from '../src/store'
 import { scratchDir } from './support/tmpdir'
 
 /**
@@ -101,29 +100,41 @@ describe('deletePath preview', () => {
       expect(result.gate.classification).toBe('free')
     }
     expect(existsSync(file)).toBe(true)
-    expect(await listSafeZone(ctx.stateDir)).toHaveLength(0)
   })
 })
 
-describe('deletePath moves into the safe zone', () => {
-  it('moves a file and records it', async () => {
-    const ctx = makeCtx()
+describe('deletePath sends files to the system recycle bin', () => {
+  it('recycles a file and reports it as recycled', async () => {
+    let recycledTarget: string | undefined
+    const ctx = makeCtx({
+      destination: 'recycle-bin',
+      permanentDeleteRisk: { status: 'safe', risky: false },
+      recycler: async (paths) => {
+        recycledTarget = paths[0]
+        unlinkSync(paths[0] as string)
+        return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
+      },
+    })
     const file = join(ctx.env.workdir, 'a.txt')
     writeFileSync(file, 'hello')
 
     const result = await deletePath({ path: file }, ctx)
     expect(result.ok).toBe(true)
-    if (result.ok && result.kind === 'moved') {
-      expect(result.entry.originalPath).toBe(file)
-      expect(result.entry.bytes).toBe(5)
-    }
+    if (result.ok) expect(result.kind).toBe('recycled')
+    expect(recycledTarget).toBe(file)
     expect(existsSync(file)).toBe(false)
-    expect(await listSafeZone(ctx.stateDir)).toHaveLength(1)
   })
 
   it('asks for approval on a dangerous path and honours a rejection', async () => {
     let asked = 0
-    const base = makeCtx()
+    const base = makeCtx({
+      destination: 'recycle-bin',
+      permanentDeleteRisk: { status: 'safe', risky: false },
+      recycler: async (paths) => {
+        for (const p of paths) unlinkSync(p)
+        return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
+      },
+    })
     const ctx: DeleteContext = {
       ...base,
       requestApproval: async () => {
@@ -139,21 +150,6 @@ describe('deletePath moves into the safe zone', () => {
     expect(result.ok).toBe(false)
     // 被拒绝时必须原样留着。
     expect(existsSync(file)).toBe(true)
-    expect(await listSafeZone(base.stateDir)).toHaveLength(0)
-  })
-
-  it('records the staged file name under the entry id', async () => {
-    const ctx = makeCtx()
-    const file = join(ctx.env.workdir, 'named.txt')
-    writeFileSync(file, 'x')
-
-    const result = await deletePath({ path: file }, ctx)
-    expect(result.ok).toBe(true)
-    if (result.ok && result.kind === 'moved') {
-      // 安全区里的内容应保留可读的文件名，而不是只剩一串 id。
-      const staged = join(ctx.stateDir, 'items', result.entry.id, 'named.txt')
-      expect(existsSync(staged)).toBe(true)
-    }
   })
 })
 
@@ -208,7 +204,6 @@ describe('deletePath recycle-bin reconciliation', () => {
     expect(result.ok).toBe(true)
     if (result.ok) expect(result.kind).toBe('recycled')
     expect(existsSync(file)).toBe(false)
-    expect(await listSafeZone(ctx.stateDir)).toHaveLength(0)
   })
 })
 

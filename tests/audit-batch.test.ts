@@ -34,7 +34,7 @@ describe('appendAuditBatch', () => {
     const records = [
       { event: 'delete' as const, target: 'C:\\x\\a.log', tool: 'safe_delete', detail: 'id=1' },
       { event: 'delete' as const, target: 'C:\\x\\b.log', tool: 'safe_delete', detail: 'id=2' },
-      { event: 'restore' as const, target: 'C:\\x\\c.log', tool: 'safe_zone_restore', detail: 'id=3' },
+      { event: 'restore' as const, target: 'C:\\x\\c.log', tool: 'safe_delete', detail: 'id=3' },
     ]
 
     for (const r of records) appendAudit(a, r)

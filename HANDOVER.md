@@ -13,15 +13,14 @@
 
 其他插件直接调用 `fs.rm`、IDE 删除、资源管理器删除不在保护范围内。
 
-删除去向有两种：
+所有删除统一进入**操作系统回收站**（Windows `SHFileOperationW`、macOS Finder、
+Linux `gio trash`），插件内不再维护安全区。
 
-| 去向 | 恢复方式 | 代价 |
-|---|---|---|
-| `safe-zone`（默认） | `safe_zone_restore id=<id>` | 同卷 rename；目录需要递归统计 |
-| `recycle-bin` | Windows 资源管理器还原 | 不递归统计；系统策略/配额可能让文件不可恢复 |
+回收站不是可靠保险：组策略、`NukeOnDelete`、配额与文件系统都可能让文件
+不可恢复。插件在检测到这类风险时会先要求确认，`never` 策略下直接拒绝。
 
-安全区条目到期后由独立 worker 批量送入系统回收站。回收站不是可靠保险；
-组策略、`NukeOnDelete`、配额与文件系统都可能让第二层失效。
+v2.x 的旧安全区数据不会被静默丢弃：启动与状态查询会检测
+`<stateDir>/items/`，发现后提示用户手动处理。
 
 ## 2. 模块职责
 
@@ -30,14 +29,10 @@
 | `src/index.ts` | 配置读取、工具注册、`tools/pre-execute` 钩子、调用级审批快照 |
 | `src/command.ts` | shell/PowerShell 命令解析；区分 `identified` 与 `unverifiable` |
 | `src/classify.ts` | 路径分级：`free` / `confirm` / `protected` |
-| `src/delete-core.ts` | 单条删除核心：硬拒绝、描述、门禁、风险检查、移动 |
-| `src/tools.ts` | 6 个工具；批量删除一次审批、逐条对账 |
-| `src/store.ts` | 安全区索引、移动、还原、销毁与跨卷回滚 |
+| `src/delete-core.ts` | 单条删除核心：硬拒绝、描述、门禁、风险检查、送入回收站 |
+| `src/tools.ts` | 4 个工具；批量删除一次审批、逐条对账 |
 | `src/recycle.ts` | `SHFileOperationW`、策略/配额三态、半开熔断、TTL 缓存 |
 | `src/describe.ts` | 目标描述、有界早退枚举、整批共享测量预算 |
-| `src/prune.ts` / `src/cleanup*.ts` | 过期选择、后台 worker、批量聚合与崩溃恢复 |
-| `src/batch-manifest.ts` | 批次清单与状态流转 |
-| `src/index-lock.ts` | 索引写锁 |
 | `src/audit.ts` | JSONL 审计 |
 | `src/match.ts` | `root + match` 枚举 |
 | `src/client/` | 插件页配置表单 |
@@ -81,18 +76,18 @@
 批量回收不能只看批级 `ok`：
 
 - `succeededPaths` 中的路径算已回收，即使批级 `ok:false`；
-- `failedPaths` 中的路径可以回落安全区；
+- `failedPaths` 中的路径是确定失败，可以直接报告；
 - 两者都没有的路径是 unknown，不能报告成功；
-- `notAttempted` 表示熔断/平台不支持，一个字节都没动，可按确定失败回落。
+- `notAttempted` 表示熔断/平台不支持，一个字节都没动，可按确定失败处理。
 
 ## 4. 性能与恢复
 
-- 永久删除策略在第一次回收站决策时读取，60 秒 TTL；默认安全区启动不读注册表。
+- 永久删除策略在第一次回收站决策时读取，60 秒 TTL；纯安全区部署不需要它，
+  v3 起所有删除都走回收站，因此首次删除会触发一次探测。
 - 回收站熔断连续失败 3 次后进入 30 秒冷却；冷却结束放行一次试探，成功复位，
   失败重新冷却。不能做成永久锁。
-- `never + safe-zone` 显式路径删除不需要审批统计，钩子只记录目标身份。
 - 目录全树统计在宿主同步执行，默认最多 20 万条目；有界测量整批共享 1.5 秒预算。
-- 清理在 detached 子进程执行，工具调用只投递任务，不等待回收。
+- 删除本身就是一次回收站调用，没有后台清理进程。
 
 ## 5. 配置
 
@@ -154,9 +149,6 @@ node scripts/sync-install.mjs
 | `docs/REFERENCE.md` | 参数、配置、分级、审批策略 |
 | `docs/BOUNDARIES.md` | 保证范围与设计取舍 |
 | `docs/DEVELOPING.md` | 开发命令与验证脚本 |
-| `docs/CLEANUP-ARCHITECTURE.md` | 后台清理架构 |
-| `docs/INCIDENT-2026-10-30.md` | 会话卡死事故复盘 |
 | `docs/COMPATIBILITY.md` | 宿主与其他插件共存检查 |
 | `docs/DIAGNOSTICS.md` | 配置页排查 |
 | `docs/STARTUP-SAFETY.md` | 启动期安全 |
-| `docs/VERIFY.md` | 真机验收清单 |

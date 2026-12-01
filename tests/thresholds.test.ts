@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createTools, type ToolDeps } from '../src/tools'
-import { listSafeZone } from '../src/store'
 import { scratchDir } from './support/tmpdir'
 
 function deps(over: Partial<ToolDeps> = {}): ToolDeps & { approvals: number } {
@@ -71,7 +70,8 @@ describe('confirmation thresholds', () => {
     writeFileSync(file, 'x'.repeat(100))
     const result = await toolOf(createTools(d), 'safe_delete').execute({ path: file })
     expect(result.ok).toBe(false)
-    expect(await listSafeZone(d.stateDir)).toHaveLength(0)
+    // 被拒绝时文件必须原样留着（v3 没有安全区索引可查）。
+    expect(existsSync(file)).toBe(true)
   })
 
   it('combines with path classification: either reason is enough to ask', async () => {
@@ -112,17 +112,17 @@ describe('confirmation thresholds', () => {
     expect(captured).toMatch(/exceeds the limit of 2/)
   })
 
-  it('shows the thresholds in safe_zone_status', async () => {
+  it('shows the thresholds in safe_delete_status', async () => {
     const d = deps({ confirmFileCount: 1234, confirmBytes: 5 * 1024 * 1024 })
-    const status = await toolOf(createTools(d), 'safe_zone_status').execute({})
-    expect(status.text).toMatch(/1234 entries/)
-    expect(status.text).toMatch(/5\.0 MB/)
+    const status = await toolOf(createTools(d), 'safe_delete_status').execute({})
+    expect(status.text).toMatch(/confirmFileCount: 1234/)
+    expect(status.text).toMatch(/confirmBytes: 5\.0 MB/)
   })
 
   it('reports disabled thresholds as disabled', async () => {
     const d = deps({ confirmFileCount: 0, confirmBytes: 0 })
-    const status = await toolOf(createTools(d), 'safe_zone_status').execute({})
-    // 输出标签在 token 优化里缩短为 `confirm over:`（原来是整句）。
-    expect(status.text).toMatch(/confirm over: disabled/)
+    const status = await toolOf(createTools(d), 'safe_delete_status').execute({})
+    expect(status.text).toMatch(/confirmFileCount: disabled/)
+    expect(status.text).toMatch(/confirmBytes: disabled/)
   })
 })

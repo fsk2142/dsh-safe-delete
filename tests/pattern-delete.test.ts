@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { mkdirSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createTools, type ToolDeps } from '../src/tools'
-import { listSafeZone } from '../src/store'
 import { scratchDir } from './support/tmpdir'
 
 /**
@@ -39,6 +38,15 @@ describe('safe_delete: pattern form', () => {
       retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
+      /*
+       * v3 直接调用系统回收站。测试里用替身把文件真的删掉，这样
+       * “哪些文件被处理了”仍可断言，又不会污染本机回收站。
+       */
+      recyclerMany: async (paths) => {
+        for (const path of paths) unlinkSync(path)
+        return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
+      },
+      permanentDeleteRisk: { status: 'safe', risky: false },
     }
     const tool = createTools(deps).find((t) => t.name === 'safe_delete')
     if (tool === undefined) throw new Error('no safe_delete')
@@ -66,33 +74,31 @@ describe('safe_delete: pattern form', () => {
   it('deletes matched files and keeps the root', async () => {
     const root = scratchDir('dsd-pat-')
     const base = join(root, 'work', 'logs')
-    make(base, ['a.log', 'b.log', 'c.txt'])
+    const made = make(base, ['a.log', 'b.log', 'c.txt'])
     const { tool } = setup(root)
 
     const r = await tool.execute({ root: base, match: '*.log' })
     expect(r.ok, r.error ?? '应成功').toBe(true)
 
     // 关键：root 本身必须还在。
-    const { existsSync } = await import('node:fs')
     expect(existsSync(base), 'root 目录本身不该被删').toBe(true)
-    // 命中的文件进了安全区。
-    const entries = await listSafeZone(join(root, 'state'))
-    expect(entries).toHaveLength(2)
-    const names = entries.map((e) => e.originalPath.split(/[\\/]/).pop()).sort()
-    expect(names).toEqual(['a.log', 'b.log'])
+    // 命中的文件已离开原路径，未命中的仍在。
+    expect(existsSync(made[0] as string)).toBe(false)
+    expect(existsSync(made[1] as string)).toBe(false)
+    expect(existsSync(made[2] as string)).toBe(true)
   })
 
   it('honours exclude', async () => {
     const root = scratchDir('dsd-pat-ex-')
     const base = join(root, 'work', 'tmp')
-    make(base, ['a.log', 'keep/k.log'])
+    const made = make(base, ['a.log', 'keep/k.log'])
     const { tool } = setup(root)
 
     const r = await tool.execute({ root: base, match: '**/*.log', exclude: ['keep/**'] })
     expect(r.ok, r.error ?? '应成功').toBe(true)
 
-    const entries = await listSafeZone(join(root, 'state'))
-    expect(entries.map((e) => e.originalPath.split(/[\\/]/).pop())).toEqual(['a.log'])
+    expect(existsSync(made[0] as string)).toBe(false)
+    expect(existsSync(made[1] as string), '被 exclude 的文件必须保留').toBe(true)
   })
 
   it('honours olderThan', async () => {
@@ -107,20 +113,20 @@ describe('safe_delete: pattern form', () => {
     const r = await tool.execute({ root: base, match: '*.log', olderThan: '7d' })
     expect(r.ok, r.error ?? '应成功').toBe(true)
 
-    const entries = await listSafeZone(join(root, 'state'))
-    expect(entries.map((e) => e.originalPath.split(/[\\/]/).pop())).toEqual(['old.log'])
+    expect(existsSync(made[0] as string)).toBe(false)
+    expect(existsSync(made[1] as string), '未到期的文件必须保留').toBe(true)
   })
 
   it('errors instead of silently succeeding when nothing matches', async () => {
     const root = scratchDir('dsd-pat-none-')
     const base = join(root, 'work', 'logs')
-    make(base, ['a.log'])
+    const made = make(base, ['a.log'])
     const { tool } = setup(root)
 
     const r = await tool.execute({ root: base, match: '*.nope' })
     expect(r.ok, '没匹配到必须是失败，不能静默 ok').toBe(false)
     expect(r.error ?? '').toContain('no files matched')
-    expect(await listSafeZone(join(root, 'state')), '不该删任何东西').toHaveLength(0)
+    expect(existsSync(made[0] as string), '不该删任何东西').toBe(true)
   })
 
   it('refuses to combine with path or paths', async () => {
@@ -155,14 +161,14 @@ describe('safe_delete: pattern form', () => {
      */
     const root = scratchDir('dsd-pat-badexclude-')
     const base = join(root, 'work', 'logs')
-    make(base, ['a.log', 'keep/k.log'])
+    const made = make(base, ['a.log', 'keep/k.log'])
     const { tool } = setup(root)
 
     const r = await tool.execute({ root: base, match: '*.log', exclude: 'keep/**' })
     expect(r.ok, '传字符串应报错').toBe(false)
     expect(r.error ?? '').toContain('must be an array')
     // 关键：报错时不能已经删了东西。
-    expect(await listSafeZone(join(root, 'state')), '报错时不该删任何东西').toHaveLength(0)
+    for (const f of made) expect(existsSync(f), `${f} 不该被删`).toBe(true)
   })
 
   it('rejects a non-string entry inside exclude', async () => {
@@ -195,8 +201,6 @@ describe('safe_delete: pattern form', () => {
     const r = await tool.execute({ root: base, match: '*.log', preview: true })
     expect(r.ok).toBe(true)
     expect(r.text).toContain('PREVIEW')
-    const { existsSync } = await import('node:fs')
     for (const f of made) expect(existsSync(f), `${f} 应还在`).toBe(true)
-    expect(await listSafeZone(join(root, 'state'))).toHaveLength(0)
   })
 })

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createTools, type ToolDeps } from '../src/tools'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { scratchDir } from './support/tmpdir'
@@ -22,6 +22,15 @@ function deps(over: Partial<ToolDeps> = {}): ToolDeps {
     env: { home: join(work, 'home'), workdir: work, tmpdir: join(work, 'tmp') },
     requestApproval: async () => 'allowed-once',
     retentionDays: 7,
+    // v3 直接调用系统回收站；替身只记录并真的移除文件，不碰本机回收站。
+    recyclerMany: (paths) => {
+      for (const p of paths) {
+        const st = statSync(p, { throwIfNoEntry: false })
+        if (st !== undefined && st.isFile()) unlinkSync(p)
+      }
+      return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
+    },
+    permanentDeleteRisk: { status: 'safe', risky: false },
     ...over,
   }
 }
@@ -125,59 +134,41 @@ describe('safe_delete', () => {
   })
 })
 
-describe('safe_zone_restore', () => {
-  it('restores a previously deleted file', async () => {
-    const d = deps()
-    const file = join(d.env.workdir, 'a.txt')
-    writeFileSync(file, 'hello')
-    const tools = createTools(d)
-    const del = await toolOf(tools, 'safe_delete').execute({ path: file })
-    const id = /id:\s*(\S+)/.exec(del.text)?.[1]
-    expect(id).toBeTruthy()
-    const restored = await toolOf(tools, 'safe_zone_restore').execute({ id })
-    expect(restored.ok).toBe(true)
-    expect(existsSync(file)).toBe(true)
+describe('safe_delete_status', () => {
+  it('reports the recycle-bin destination and the confirmation thresholds', async () => {
+    const d = deps({ confirmFileCount: 1234, confirmBytes: 5 * 1024 * 1024 })
+    const result = await toolOf(createTools(d), 'safe_delete_status').execute({})
+    expect(result.text).toContain('destination: system recycle bin')
+    expect(result.text).toMatch(/confirmFileCount: 1234/)
+    expect(result.text).toMatch(/confirmBytes: 5\.0 MB/)
+  })
+
+  it('reports disabled thresholds as disabled', async () => {
+    const d = deps({ confirmFileCount: 0, confirmBytes: 0 })
+    const result = await toolOf(createTools(d), 'safe_delete_status').execute({})
+    expect(result.text).toMatch(/confirmFileCount: disabled/)
+    expect(result.text).toMatch(/confirmBytes: disabled/)
   })
 })
 
-describe('safe_zone_list', () => {
-  it('reports an empty safe zone', async () => {
-    const result = await toolOf(createTools(deps()), 'safe_zone_list').execute({})
-    expect(result.text).toMatch(/empty/i)
-  })
-})
-
-describe('safe_zone_status', () => {
-  it('reports the retention window and says there is no capacity cap', async () => {
-    const result = await toolOf(createTools(deps()), 'safe_zone_status').execute({})
-    // 保留期来自 deps（测试里是 7 天）；容量上限已从产品移除。
-    expect(result.text).toMatch(/retention: 7d/)
-    expect(result.text).toContain('no capacity cap')
-    /*
-     * 清理改成独立子进程后，文案不再说"只在工具调用时清理"，
-     * 而是报**任务状态**。这里断言的是"用户能看出清理不是准点同步的"。
-     */
-    expect(result.text).toContain('cleanup:')
-  })
-})
-
-describe('safe_zone_check', () => {
-  it('is read-only and reports PASS on a valid composition', async () => {
+describe('safe_delete_check', () => {
+  it('is read-only and reports the environment facts', async () => {
     const d = deps()
     const profile = join(d.env.home, '.dsh', 'profiles', 'desktop')
     mkdirSync(profile, { recursive: true })
     writeFileSync(join(profile, 'package.json'), JSON.stringify({ name: 'p', private: true }))
-    writeFileSync(join(profile, 'cordis.patch.yml'), '- id: x\n')
-    const result = await toolOf(createTools(d), 'safe_zone_check').execute({})
-    expect(result.text).toMatch(/PASS/i)
+    const result = await toolOf(createTools(d), 'safe_delete_check').execute({})
+    expect(result.text).toContain(`platform: ${process.platform}`)
+    expect(result.text).toContain(`workdir: ${d.env.workdir}`)
+    expect(result.text).toMatch(/recycler available: (yes|no)/)
+    expect(result.text).toMatch(/recycle breaker: (tripped|closed)/)
   })
 
-  it('reports FAIL for a malformed package.json', async () => {
+  it('surfaces leftover v2.x safe-zone data instead of hiding it', async () => {
     const d = deps()
-    const profile = join(d.env.home, '.dsh', 'profiles', 'desktop')
-    mkdirSync(profile, { recursive: true })
-    writeFileSync(join(profile, 'package.json'), '{ not json')
-    const result = await toolOf(createTools(d), 'safe_zone_check').execute({})
-    expect(result.text).toMatch(/FAIL/i)
+    mkdirSync(join(d.stateDir, 'items', 'abc'), { recursive: true })
+    writeFileSync(join(d.stateDir, 'items', 'abc', 'old.txt'), 'x')
+    const result = await toolOf(createTools(d), 'safe_delete_check').execute({})
+    expect(result.text).toMatch(/legacy v2\.x safe-zone items: 1 leftover/)
   })
 })

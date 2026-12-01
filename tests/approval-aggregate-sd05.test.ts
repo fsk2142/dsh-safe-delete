@@ -5,7 +5,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createTools, type ToolDeps } from '../src/tools'
-import { listSafeZone } from '../src/store'
 import { scratchDir } from './support/tmpdir'
 
 /**
@@ -152,8 +151,7 @@ describe('SD-05: aggregate thresholds are enforced', () => {
     const r = await toolOf(tools, 'safe_delete').execute({ paths: files })
 
     expect(r.ok, '拒绝后应失败').toBe(false)
-    expect(await listSafeZone(state), '安全区应为空').toHaveLength(0)
-    // 原文件都还在。
+    // v3 起没有安全区索引可查：未移动的证据是原文件都还在。
     for (const f of files) {
       expect(readFileSync(f, 'utf8')).toBe('x')
     }
