@@ -29,7 +29,7 @@ describe('slash command permanent-delete risk wiring', () => {
     const file = join(work, 'a.txt')
     writeFileSync(file, 'x')
     const ctx = makeFakeCtx({ home: root })
-    apply(ctx as never, { stateDir, homeDir: root, deleteDestination: 'recycle-bin', autoPrune: false } as never)
+    apply(ctx as never, { stateDir, homeDir: root } as never)
     const command = ctx.registeredCommands.find((entry) => entry.name === 'safe-delete')
     if (command?.handler === undefined) throw new Error('slash command was not registered')
 

@@ -21,7 +21,7 @@ describe('slash config locale wiring', () => {
   it('uses locale.preference=en and falls back to Chinese when absent', async () => {
     const root = scratchDir('dsd-slash-locale-')
     const ctx = makeFakeCtx({ home: root })
-    apply(ctx as never, { stateDir: join(root, 'state'), homeDir: root, autoPrune: false } as never)
+    apply(ctx as never, { stateDir: join(root, 'state'), homeDir: root } as never)
     withSettings(ctx, 'en')
     const command = ctx.registeredCommands.find((entry) => entry.name === 'safe-delete')
     if (command?.handler === undefined) throw new Error('slash command was not registered')

@@ -197,7 +197,7 @@ describe('SD-05: aggregate thresholds are enforced', () => {
 
   it('asks for a free pattern root through the registered hook', async () => {
     const ctx = makeFakeCtx({ approvalPolicy: 'ask' })
-    apply(ctx as never, { autoPrune: false, homeDir: 'C:/hook-home', stateDir: process.platform === 'win32' ? 'C:/hook-state' : '/tmp/dsd-hook-state' })
+    apply(ctx as never, { homeDir: 'C:/hook-home', stateDir: process.platform === 'win32' ? 'C:/hook-state' : '/tmp/dsd-hook-state' })
     const result = await ctx.preExecute({ name: 'safe_delete', arguments: { root: 'C:/hook-work', match: '*.log' } })
     expect(result.kind).toBe('ask')
   })

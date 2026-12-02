@@ -65,7 +65,7 @@ describe('host wiring for volatile config and call-bound snapshots', () => {
     writeFileSync(join(work, 'a.log'), 'x')
     writeFileSync(join(work, 'a.txt'), 'x')
     const ctx = makeFakeCtx({ home: root, approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir, homeDir: root, autoPrune: false } as never)
+    apply(ctx as never, { stateDir, homeDir: root } as never)
 
     const args: Record<string, unknown> = { root: work, match: '*.log', exclude: ['keep/**'] }
     const exec = { name: 'safe_delete', arguments: args }
@@ -89,7 +89,7 @@ describe('host wiring for volatile config and call-bound snapshots', () => {
     mkdirSync(outside)
     writeFileSync(join(outside, 'important.log'), 'outside')
     const ctx = makeFakeCtx({ home: root, approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir, homeDir: root, autoPrune: false } as never)
+    apply(ctx as never, { stateDir, homeDir: root } as never)
 
     const args: Record<string, unknown> = { root: missingRoot, match: '*.log' }
     const exec = { name: 'safe_delete', arguments: args }
@@ -102,3 +102,4 @@ describe('host wiring for volatile config and call-bound snapshots', () => {
     expect(readFileSync(join(outside, 'important.log'), 'utf8')).toBe('outside')
   })
 })
+
