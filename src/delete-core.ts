@@ -56,15 +56,8 @@ export interface DeleteContext {
   /** 单次删除的字节数阈值；`0` 表示关闭。 */
   confirmBytes: number
   /**
-   * 目录下界不足以判定时的补救：做一次有界早退枚举（2026-11-08）。
-   *
-   * 回收站模式只量顶层，所以目录的 `bytes` 是下界 —— 下界没超时 `assessQuota`
-   * 只能返回 `unknown`，也就是**每次都要审批**。CLI 的审批通道恒拒绝，于是
-   * CLI 连一个几 MB 的目录都删不掉。
-   *
-   * **工厂，不是一次性闭包**（2026-11-10 复审 D04）：传进来的函数如果是
-   * 在插件加载时创建好的，它的 1.5 秒预算早就过期了，之后每次目录测量都
-   * 返回 `incomplete`。这里每次调用现造一个。
+   * 目录下界不足以判定回收站配额时的有界早退枚举工厂。
+   * 每次删除调用必须现造实例，避免超时预算跨调用过期。
    */
   makeMeasureBounded?: () => (target: string, limitBytes: number) => BoundedMeasure
   /**
@@ -237,20 +230,7 @@ export function isDriveRoot(p: string): boolean {
 }
 
 /**
- * 判断目标是否落在安全区自己的状态目录里。
- *
- * ## 大小写必须归一化（2026-11-01 审查 SD-06）
- *
- * Windows 上 `C:\X\STATE` 与 `C:\X\state` 是同一个目录，而 `startsWith`
- * 区分大小写。第一版直接比较，于是大写写法能把"目标是安全区自己"
- * 判成 false —— 自保护被绕过。
- *
- * 复用 `classify.ts` 里已有的归一化（那里早就是这么做的），
- * 避免两处规则漂移。
- *
- * @param target 待判定路径。
- * @param stateDir 安全区目录。
- * @returns 在安全区内返回 true。
+ * 判断目标是否落在状态目录之内（复用 `classify.ts` 归一化，防止 Windows 大小写绕过）。
  */
 export function isInsideStateDir(target: string, stateDir: string): boolean {
   const state = normalizeForCompare(stateDir)
@@ -295,49 +275,24 @@ export function decideGate(
 }
 
 /**
- * 一次删除的「空间后果」预估。
+ * 执行一次单目标删除：禁区硬拒绝 → 存在性检查 → 描述与门禁 → 审批与快照校验 → 移入系统回收站。
  *
- * 为什么需要它：安全区的容量上限只决定**何时清理**，不阻止删除。于是会出现两种
- * 用户没预期的情况：
- *
- *   1. 删进去的条目超过上限 → 同一轮的 `afterMove` 立刻把它清到回收站，
- *      但输出仍写着「7 天可恢复」；
- *   2. 跨卷时（源在 D、安全区在 C）会**真实复制一份到 C 盘**，把系统盘吃掉
- *      同等大小的空间，而"清理到回收站"只是同卷 rename，**并不会还回来**。
- *
- * 所以动手之前就要把这两件事说清楚。
- */
-/**
- * 执行一次删除。
- *
- * 顺序即正确性：先证明目标存在且不是禁区，再描述，再（必要时）问人，最后才移动。
- *
- * ## 什么时候才问人
- *
- * 只在**真的有风险**时问，普通删除绝不打扰（频繁弹确认会训练用户无脑点允许，
- * 反而更危险）。三个独立理由，任一命中问**一次**（不叠加问多次）：
- *
- *   1. 路径危险（家目录、profile 清单、node_modules…）
- *   2. 这一单太大（条目数或字节数超阈值）
- *   3. 空间后果异常：会把安全区撑过上限，或跨卷复制写不下
+ * 仅在存在真实风险（危险路径、超条目/字节阈值、永久删除策略或配额风险）时请求确认，
+ * 回收站失败时原样保留文件，绝不降级为永久删除。
  */
 export async function deletePath(request: DeleteRequest, ctx: DeleteContext): Promise<DeleteResult> {
   const raw = request.path ?? ''
   if (raw.trim() === '') return { ok: false, error: 'path is required' }
   const target = path.resolve(raw)
 
-  // 1. 禁区：盘符根、安全区自身。
+  // 1. 禁区：盘符根、状态目录自身。
   const refusal = hardRefusal(target, ctx.stateDir)
   if (refusal !== undefined) return { ok: false, error: refusal }
 
   // 2. 存在性。
   if (lstatSync(target, { throwIfNoEntry: false }) === undefined) return { ok: false, target, error: `not found: ${target}` }
 
-  // 3. 描述。
-  /*
-   * 回收站模式跳过目录的全树统计（`stats: false`）：那是删除路径上唯一
-   * 与文件数成正比的成本，而该模式不做按大小的确认，也不需要那两个数字。
-   */
+  // 3. 描述：关闭条目/字节阈值时跳过递归全树统计以降低大目录开销。
   const needsStats = ctx.confirmFileCount > 0 || ctx.confirmBytes > 0
   const description = describeTarget(target, needsStats ? {} : { stats: false })
   const gate = decideGate(target, description, ctx)
@@ -479,18 +434,7 @@ export function approvalFailureText(outcome: ApprovalOutcome, target: string, sn
 /** `reason` 的最大长度。 */
 const MAX_REASON_CHARS = 200
 
-/**
- * 自由文本里的凭据形态。
- *
- * ## 为什么需要它们（2026-11-10 复审 D11）
- *
- * `reason` 是模型或用户给的自由文本，会进索引、进 `journal.jsonl`，
- * 而 `safe_zone_journal` / `safe_zone_list` 会把它**原样返回模型上下文**。
- * shell 命令原文早就不记了（改成长度+SHA-256 指纹），这条是同一类暴露面
- * 剩下的那一半。
- *
- * 200 字符的上限不是脱敏：20 字符的令牌会完整进去。
- */
+/** `reason` 会写入审计日志并可能回显给模型，落盘前需先脱敏常见凭据形态再截断长度。 */
 const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
   // `Bearer <token>`
   { pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, replacement: 'Bearer <redacted>' },
@@ -525,26 +469,7 @@ export function redactReason(text: string): string {
 }
 
 /**
- * 把删除理由收进安全长度并脱敏。
- *
- * ## 为什么要截
- *
- * `reason` 是模型或用户给的**自由文本**，会被写进索引与审计日志**各一份**。
- * 没有上限时：
- *
- *   - 模型把一段文件内容贴进来当理由 → 索引膨胀，而索引每次删除/清理都要全量
- *     读写（1000 条时 268 KB、5000 条时 1.3 MB），等于把整个插件的 I/O 成本推高；
- *   - 那段文本可能含敏感信息（密钥、私信），于是长期留在磁盘上。
- *
- * 实测：传 10000 字符，索引与审计里各存了 10000 字符。
- *
- * ## 为什么先脱敏再截
- *
- * 顺序反过来的话，一个长键值对可能正好被截在令牌中间 —— 前缀留在文本里、
- * 令牌本身也在。先抹掉整段再截，才不会留下半截凭据。
- *
- * @param reason 原始理由（可能为空或超长）。
- * @returns 长度不超过 `MAX_REASON_CHARS` 的理由；空输入返回 undefined。
+ * 对删除理由先脱敏再限长（先脱敏避免截断导致半截凭据残留）。
  */
 export function boundReason(reason: string | undefined): string | undefined {
   if (reason === undefined || reason === '') return undefined
@@ -565,17 +490,7 @@ export function humanBytes(bytes: number): string {
   return `${value.toFixed(1)} ${units[unitIndex]}`
 }
 
-/**
- * 顶层条目列表后面那行「还有多少」。
- *
- * ## 为什么不能直接算差值（2026-11-04）
- *
- * 旧代码写 `${d.fileCount - 10} more`。回收站模式跳过统计时 `fileCount` 是 0，
- * 于是打印出 `-10 more`。统计被跳过时改用不带数字的说法。
- *
- * @param d 目标描述。
- * @returns 以换行开头的追加文本。
- */
+/** 顶层条目列表后的省略提示（跳过递归统计时不基于 `fileCount` 计算差值）。 */
 function moreText(d: TargetDescription): string {
   if (d.statsOmitted === true) return '\n  … and more'
   const rest = d.fileCount - d.topEntries.slice(0, 10).length
@@ -621,16 +536,7 @@ export function describePreview(
   )
 }
 
-/**
- * 把「直接进回收站」的结论拼成人看的文本。
- *
- * 与 `describeMoved` 的关键差别：**没有条目 id**，因为安全区索引里没有它 ——
- * 取回要去系统回收站，不是 `safe_zone_restore`。这一点必须写明，否则模型会
- * 编一个 id 去调恢复工具。
- *
- * @param result 删除结果。
- * @returns 人看的文本。
- */
+/** 将「已移入系统回收站」结果格式化为文本，明确提示需在系统回收站还原。 */
 export function describeRecycled(
   result: Extract<DeleteResult, { kind: 'recycled' }>,
 ): string {
@@ -647,19 +553,7 @@ export function describeRecycled(
 }
 
 /**
- * 硬拒绝：这些目标**永远**不许删，批量路径也一样。
- *
- * ## 为什么必须共享（2026-11-04 审查 Important-4）
- *
- * 这两条判定原来只写在 `deletePath` 里。批量删除走 `deleteMany`，它两条都没有；
- * 而回收站分支又跳过了 `stageInto` 自带的自保护（那里也会拒绝安全区自身）。
- *
- * 于是 `paths: [stateDir]` 在改前被逐条拒绝，改后只要一次审批就能把**安全区
- * 自己**（旧删除的唯一副本）送进回收站 —— 数据丢失级别的回归。
- *
- * @param target 已 resolve 的目标路径。
- * @param stateDir 安全区根目录。
- * @returns 拒绝原因；可以删时返回 `undefined`。
+ * 硬拒绝判定（单目标与批量路径共享）：禁止删除设备命名空间、盘符根、无法安全解析父路径的目标或插件状态目录自身。
  */
 export function hardRefusal(
   target: string,

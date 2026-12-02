@@ -45,21 +45,8 @@ export type RegQueryOutcome = {
 export type RegQueryRunner = (key: string, name?: string) => RegQueryOutcome
 
 /**
- * 读注册表值的结果（三态）。
- *
- * ## 为什么不能是 `string | undefined`（2026-11-05 第三轮复审 R01）
- *
- * `undefined` 同时承担了两个相反的语义：
- *
- * | 事实 | 该字段的旧值 | 下游结论 |
- * |---|---|---|
- * | 值确实不存在 | `undefined` | safe（对） |
- * | 访问被拒绝 | `undefined` | safe（**错**） |
- * | `reg.exe` 起不来 | `undefined` | safe（**错**） |
- * | 查询失败 / 输出解析不了 | `undefined` | safe（**错**） |
- *
- * 而 `safe` 的下游动作是「不问、直接进回收站」，那一步可能是永久删除。
- * 所以结果类型必须**能把"不存在"和"读不到"分开**。
+ * 注册表读取三态结果：严格区分「确认不存在 (`missing`)」与「读取失败 (`error`)」，
+ * 防止权限受限或 `reg.exe` 失败被静默判成安全。
  */
 export type RegistryReadResult =
   | { kind: 'value'; value: string }
@@ -78,27 +65,7 @@ export type RegistryRead = (key: string, name: string) => RegistryReadResult
  */
 export type RegistryReader = (key: string, name: string) => RegistryReadResult | string
 
-/**
- * 把任意返回值收敛成 `RegistryReadResult`。**这一层是运行时的兜底。**
- *
- * ## 为什么类型收窄还不够（2026-11-05 自检）
- *
- * 上一版直接 `raw.kind`。类型上 `RegistryReader` 已经不允许 `undefined`，但运行时
- * 仍然会有：JS 调用方、旧版本注入的适配器、`as any`、以及任何我没预料到的写法。
- * 一旦漏进来，`detectPermanentDeleteRisk()` 就抛 `TypeError`。
- *
- * 而它是在 `apply()` 里**同步**调用的，`apply()` 没有 try/catch：
- *
- * ```text
- * apply() 抛错 → pre-execute 钩子没注册 → 所有删除都没有拦截
- * ```
- *
- * 一个保护性检查的崩溃会让保护**完全消失**。所以这里宁可把不认识的返回值
- * 判成 `unknown`（= 问人），也绝不抛错。类型层防"写错"，运行时层防"加载崩"。
- *
- * @param result 读取函数的原始返回值。
- * @returns 规范化后的结果；无法识别时是 `error`（= unknown）。
- */
+/** 运行时兜底收敛：任何非法/非三态返回值均按 `error`（即 `unknown`）处理，绝不抛错阻断插件运行。 */
 function coerceRegistryRead(result: unknown): RegistryReadResult {
   if (typeof result === 'string') return { kind: 'value', value: result }
   if (result !== null && typeof result === 'object') {
@@ -117,12 +84,7 @@ function coerceRegistryRead(result: unknown): RegistryReadResult {
       }
     }
   }
-  /*
-   * `undefined` / `null` / 数字 / 布尔 / 数组 / 无 kind 的对象。
-   *
-   * 旧测试里的 `() => undefined` 曾经表示"值不存在"。那正是 R01 要消灭的歧义，
-   * 所以这里**不能**把它当 missing —— 它是一个不该出现的返回值，按未知处理。
-   */
+  // 无法识别的返回值一律视为 error（fail-closed），绝不当作 missing。
   return {
     kind: 'error',
     reason: `the registry reader returned an unrecognised result (${result === null ? 'null' : typeof result})`,
@@ -269,39 +231,8 @@ export function createRegReader(run: RegQueryRunner = runRegQuery): RegistryRead
 }
 
 /**
- * 每卷的 `NukeOnDelete` 检查（2026-11-05 第四轮自检）。
- *
- * ## 为什么必须有这一条
- *
- * 判「删除会被永久执行」原来只看**全局**开关
- * `Policies\Explorer\NoRecycleFiles`。但 Windows 还有一条**按卷**的开关，
- * 就在插件为了读配额已经访问的那个键下面：
- *
- * ```text
- * HKCU\...\Explorer\BitBucket\Volume\{GUID}
- *     MaxCapacity    REG_DWORD    0x...   ← 配额，读了
- *     NukeOnDelete   REG_DWORD    0x1     ← 永久删除，从来没读
- * ```
- *
- * `NukeOnDelete = 1` 表示该卷**不使用回收站**：删除直接永久执行。它比
- * `NoRecycleFiles` 更隐蔽 —— 全局策略没动，只把某个卷设成清空就行。
- *
- * 前几轮复审漏掉这条，是因为 R01/R02 修的是**读取失败**的处理；这一条是
- * **压根没读**。失败形态一样（静默放行），根因不同。
- *
- * ## 判据与方向
- *
- * - 任一卷 `NukeOnDelete = 1` → **risky**；
- * - 全部卷都读到且为 0（或该值不存在，即默认 0）→ 这一条确认安全；
- * - 列不出卷 / 某个卷读失败 / 值解析不了 → **unknown**。
- *
- * 「任一卷为 1 就 risky」是刻意的保守：钩子层拿不到可靠的目标-卷映射
- * （盘符到卷 GUID 还要额外查询），所以按最坏情况问人。误报的代价是
- * 多一次点击；漏报的代价是不可恢复的数据丢失。
- *
- * @param read 注册表读取器。
- * @param listKeys 列卷函数。
- * @returns 三态判定；`safe` 表示这一项确认无风险。
+ * 每卷 `NukeOnDelete` 检查（`BitBucket\Volume\{GUID}`）：
+ * 任一卷为 1 → `risky`；全部卷读到且为 0 或确认缺失 → `safe`；列卷或读值失败 → `unknown`。
  */
 function detectPerVolumeNukeRisk(
   read: RegistryReader,
@@ -342,10 +273,7 @@ function detectPerVolumeNukeRisk(
           `(${error instanceof Error ? error.message : String(error)}); whether it bypasses the recycle bin is unknown`,
       }
     }
-    /*
-     * 值不存在 = 默认 0 = 该卷正常使用回收站。这是**确认**的事实，
-     * 因为读取器已经把"读失败"和"不存在"分开了（第三轮复审 R01）。
-     */
+    // 读取器已区分「值不存在」与「读取失败」，missing 表示该卷采用默认 0（启用回收站）。
     if (result.kind === 'missing') continue;
     if (result.kind === 'error') {
       return {
@@ -385,34 +313,9 @@ function detectPerVolumeNukeRisk(
 }
 
 /**
- * 检测「删除会被系统永久执行」的策略。
+ * 检测 Windows 永久删除策略（同时检查全局 `NoRecycleFiles` 与每卷 `NukeOnDelete`）。
  *
- * ## 两个独立的开关（2026-11-05 第四轮自检）
- *
- * 有两处会让删除绕过回收站，必须都查：
- *
- * | 开关 | 范围 | 键 |
- * |---|---|---|
- * | `NoRecycleFiles` | 全局 | `Policies\Explorer` |
- * | `NukeOnDelete` | **每卷** | `BitBucket\Volume\{GUID}` |
- *
- * 只看全局那一条会漏掉"全局正常、只有系统盘被设成清空"的配置 —— 而那正是
- * 想彻底删干净的人会设的。
- *
- * ## 读失败 ≠ 确认安全（2026-11-05 第二轮复审 R02）
- *
- * 旧实现 catch 之后返回 `{ risky: false }` 并在注释里写「不能因为一次读注册表
- * 失败就拦住所有删除」。那条件本身没错，错在**结论**：读失败说明的是「不知道」，
- * 不是「没有这条策略」。把未知当安全，等于在受限账户 / 策略被拦 / 非标准卷上
- * 静默关掉这层保护。
- *
- * 现在分三态。`unknown` 的处置交给调用方：
- * 回收站模式下 ask，`never` 下拒绝（见 `decideHookRisk` 与 `deletePath`）。
- *
- * @param options.platform 平台（测试注入，默认 `process.platform`）。
- * @param options.readRegistry 注册表读取替身。
- * @param options.listVolumeKeys 列卷替身（与 `assessQuota` 同名同义）。
- * @returns 三态判定。`status === 'risky'` 时调用方必须先问人。
+ * 读取失败返回 `unknown`（绝不静默判为 `safe`），由上层在 `ask` 策略下询问、`never` 策略下拒绝。
  */
 export function detectPermanentDeleteRisk(
   options: {
@@ -499,16 +402,10 @@ function readGlobalRecyclePolicy(
 const PERMANENT_RISK_CACHE_TTL_MS = 60_000
 
 /**
- * 造一个惰性、带 TTL 的永久删除风险读取器。
+ * 创建惰性、带 TTL（默认 60s）的永久删除风险读取器。
  *
- * ## 为什么不再在 apply 时同步读（2026-11-25 复审）
- *
- * 默认部署走安全区，根本不使用回收站策略；旧实现仍在启动时同步跑两次
- * `reg.exe`，本机实测 221–314ms。策略还会在运行期被组策略修改，因此
- * 既不能启动时白读，也不能永久缓存第一次结论。
- *
- * 现在：第一次回收站决策才读，60 秒内复用，过期重读。读取抛错时保守
- * 返回 `unknown`，与 `detectPermanentDeleteRisk` 的三态契约一致。
+ * 避免在插件 `apply()` 阶段同步执行 `reg.exe` 阻塞启动，同时确保运行期策略变更可在 TTL 后感知；
+ * 底层读取异常时保守返回 `unknown`。
  */
 export function createPermanentDeleteRiskProvider(options: {
   detect?: () => PermanentDeleteRisk

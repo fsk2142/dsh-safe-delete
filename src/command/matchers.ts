@@ -47,18 +47,7 @@ export function containsDeleteCommand(text: string): boolean {
     if (containsDeleteCommand(inner) && innerHasCommandVerb(inner)) return true
   }
 
-  /*
-   * 3) "把后面的字符串当命令执行"的包装器（2026-11-01 定版复核第 6 项）。
-   *
-   * 上面只查**命令位**的动词。而 `sh -c "rm -rf /tmp/x"` 里 `rm` 位于字符串
-   * 参数中，不在命令位 —— 所以这里原本返回 false。
-   *
-   * 单独解析整条命令时 `parseCommand` 会先 `unwrapExecutedCommand`，能识别；
-   * 但 `mentionsOnly` 只做切段、没做解包，于是"已经是真删除的命令 + 只读
-   * 前缀"就漏掉了。
-   *
-   * 这里补上解包：把包装器里的那段代码按命令再判一次。
-   */
+  // 3) 解包命令执行包装器（如 `sh -c "..."`）并递归检查内层代码。
   const unwrapped = unwrapExecutedCommand(text)
   if (unwrapped !== null && containsDeleteCommand(unwrapped)) return true
 
@@ -97,32 +86,8 @@ export function isDeleteVerb(token: string): boolean {
 }
 
 /**
- * 在**参数位置**表达删除的标记（2026-11-01 审查 SD-10）。
- *
- * `DELETE_VERBS` 是**命令名**的集合。但有些工具把删除表达为**选项**：
- *
- * ```
- * find /tmp/x -delete          ← 命令名是 find（不在 DELETE_VERBS 里）
- * rsync --delete src/ dst/     ← 命令名是 rsync
- * ```
- *
- * 切段后的 `mentionsOnly` 只查段首是不是删除动词，于是
- * `echo ready; find /tmp/x -delete` 被判为"仅提及"而放行 ——
- * 而 `find /tmp/x -delete` 单独出现时能被别处的整串正则抓到。
- *
- * 隔离验证：前者 `destructive=false`，后者 `true`。同一个删除，加了只读前缀
- * 就豁免了。
- */
-
-/**
- * 判断一个 token 是否是"参数位置的删除标记"。
- *
- * 也覆盖方法调用形态：`.delete()`、`.unlink()`、`.rmdir()`、`.remove()`
- * —— PowerShell 的 `(Get-Item x).Delete()` 与 Node 的 `fs.unlinkSync(x)`
- * 都是这种形状，动词不在段首。
- *
- * @param token token（已小写、已去引号）。
- * @returns 是删除标记返回 true。
+ * 判断一个 token 是否是参数位置的删除标记（如 `find -delete`、`rsync --delete`）
+ * 或删除方法调用（`.delete()`、`.unlink()`、`.rmdir()`、`.remove()`）。
  */
 export function isDeleteArgumentMarker(token: string): boolean {
   const cleaned = token.toLowerCase().replace(/^['"]|['"]$/g, '')

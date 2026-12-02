@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig, type UserConfig } from 'tsdown'
 
 const PACKAGE_NAME = 'dsh-safe-delete'
+const PACKAGE_VERSION = (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version
 
 /**
  * 宿主运行时提供的包：必须保持 external，避免 inline 后破坏 `instanceof` 与 `.volatile()` 引用语义。
@@ -76,6 +78,9 @@ const clientConfig: UserConfig = {
   dts: false,
   minify: true,
   clean: false,
+  define: {
+    __DSH_SAFE_DELETE_VERSION__: JSON.stringify(PACKAGE_VERSION),
+  },
   outputOptions: {
     entryFileNames: 'client.js',
     banner: [

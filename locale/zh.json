@@ -29,5 +29,16 @@
   "confirmFileCountHint": "超过这个数量就先问一次。0 = 关闭。",
   "confirmBytesLabel": "单次删除大小确认",
   "confirmBytesHint": "超过这个大小就先问一次。0 = 关闭。",
-  "bytesUnitLabel": "{label}单位"
+  "bytesUnitLabel": "{label}单位",
+  "updateRowTitle": "版本检测与快捷更新",
+  "updateSourceHint": "GitHub Releases · fsk2142/dsh-safe-delete",
+  "currentVersionLabel": "v{version}",
+  "latestBadge": "✓ v{version} 已是最新",
+  "newVersionBadge": "发现新版本 v{version}",
+  "checkUpdateFailed": "检查失败，请稍后重试",
+  "checkUpdateNow": "检查更新",
+  "checkingUpdate": "检查中…",
+  "copyUpdateUrl": "复制更新链接",
+  "copied": "已复制",
+  "openRelease": "查看更新"
 }

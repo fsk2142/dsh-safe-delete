@@ -1,10 +1,10 @@
 /**
- * 模型工具集合（v3.0.0 纯回收站架构）。
+ * 模型工具集合（纯系统回收站架构）。
  *
  * 严格遵循 DSH 宿主工具契约（`parameters`、`output: { schema, render }`、`ToolResult { ok, text, error? }`），
  * 提供 4 个工具：
  * - `safe_delete`：单路径 / 多路径 / `root + match` 批量移入系统回收站（支持 preview）
- * - `safe_delete_status`：查看回收站可用性、策略风险、熔断状态、确认阈值与 v2.x 遗留安全区提示
+ * - `safe_delete_status`：查看回收站可用性、策略风险、熔断状态、确认阈值与遗留安全区提示
  * - `safe_delete_check`：只读环境与配置自检
  * - `safe_delete_journal`：查看最近的删除/拦截审计日志
  */
@@ -82,20 +82,19 @@ export interface ToolDefinition {
   execute(args: Record<string, unknown>, context?: unknown): Promise<ToolResult>
 }
 
-/** 工具依赖（保留与 v2.x 测试兼容的可选旧字段，但运行时统一走系统回收站）。 */
+/** 工具依赖（保留可选兼容字段以兼容旧调用方类型，运行时统一走系统回收站）。 */
 export interface ToolDeps {
   stateDir: string | (() => string)
   env: ClassifyEnv | (() => ClassifyEnv)
   requestApproval: (reason: string) => Promise<ApprovalOutcome>
   confirmFileCount?: number | (() => number)
   confirmBytes?: number | (() => number)
-  /** @deprecated v3.0.0 已移除安全区，保留可选字段仅为兼容旧调用方类型。 */
+  /** @deprecated 已移除插件内安全区，仅保留可选类型兼容。 */
   retentionDays?: number | (() => number)
-  /** @deprecated v3.0.0 已移除安全区。 */
+  /** @deprecated 已移除插件内安全区。 */
   autoPrune?: boolean | (() => boolean)
-  /** @deprecated v3.0.0 已移除安全区。 */
+  /** @deprecated 已移除插件内安全区。 */
   crossVolumeCopy?: boolean | (() => boolean)
-  /** @deprecated v3.0.0 统一走系统回收站。 */
   recycler?: Recycler
   recyclerMany?: (absPaths: readonly string[]) => RecycleManyOutcome | Promise<RecycleManyOutcome>
   permanentDeleteRisk?: PermanentDeleteRisk | (() => PermanentDeleteRisk)

@@ -1,5 +1,5 @@
 /**
- * 插件页里的「安全删除设置」表单（v3.0.0 纯回收站架构）。
+ * 插件详情页「安全删除设置」表单与版本更新检查入口。
  *
  * @module dsh-safe-delete/client
  */
@@ -8,6 +8,7 @@ import type { FocusEvent, ReactElement, ReactNode } from 'react'
 
 import en from '../../locale/en.json'
 import zh from '../../locale/zh.json'
+import { ensurePageStyles } from './css'
 import {
   asConfigForm,
   coerceFieldValue,
@@ -26,6 +27,12 @@ import {
   type SettingsRemote,
   type Translate,
 } from './protocol'
+import {
+  checkLatestRelease,
+  PLUGIN_VERSION,
+  RELEASE_PAGE_URL,
+  type UpdateCheckResult,
+} from './update-check'
 
 interface ClientContext {
   inject?: (services: string[], callback: (scoped: Record<string, unknown>) => unknown) => unknown
@@ -47,7 +54,7 @@ let capturedRemote: SettingsRemote | undefined
 let capturedForm: ConfigForm | undefined
 
 function showFocusOutline(event: FocusEvent<HTMLElement>): void {
-  event.currentTarget.style.outline = '2px solid #3355ff'
+  event.currentTarget.style.outline = '2px solid var(--dsw-alias-state-business-primary)'
   event.currentTarget.style.outlineOffset = '2px'
 }
 
@@ -77,9 +84,128 @@ class SettingsBoundary extends Component<{ fallback: string; children: ReactNode
     return { failed: true }
   }
   override render(): ReactNode {
-    if (this.state.failed) return <div role="alert">{this.props.fallback}</div>
+    if (this.state.failed) {
+      return (
+        <div role="alert" className="dsd-status">
+          {this.props.fallback}
+        </div>
+      )
+    }
     return this.props.children
   }
+}
+
+function UpdateCheckRow({ t }: { t: Translate }): ReactElement {
+  const [result, setResult] = useState<UpdateCheckResult | undefined>(undefined)
+  const [checking, setChecking] = useState<boolean>(false)
+  const [copied, setCopied] = useState<boolean>(false)
+  const aliveRef = useRef<boolean>(true)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+      if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  const handleCheck = useCallback(async () => {
+    setChecking(true)
+    try {
+      const next = await checkLatestRelease()
+      if (aliveRef.current) setResult(next)
+    } finally {
+      if (aliveRef.current) setChecking(false)
+    }
+  }, [])
+
+  const releaseUrl = result?.releaseUrl ?? RELEASE_PAGE_URL
+
+  const handleCopy = useCallback(() => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined) {
+      void navigator.clipboard.writeText(releaseUrl).catch(() => {})
+    }
+    setCopied(true)
+    if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => {
+      if (aliveRef.current) setCopied(false)
+    }, 1800)
+  }, [releaseUrl])
+
+  const handleOpen = useCallback(() => {
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(releaseUrl, '_blank', 'noopener,noreferrer')
+    }
+  }, [releaseUrl])
+
+  const badge =
+    result?.status === 'update' && result.latestVersion !== undefined ? (
+      <span className="dsd-badge dsd-badge--update">
+        {t('newVersionBadge', { version: result.latestVersion })}
+      </span>
+    ) : result?.status === 'latest' ? (
+      <span className="dsd-badge dsd-badge--latest">
+        {t('latestBadge', { version: result.currentVersion })}
+      </span>
+    ) : (
+      <span className="dsd-badge dsd-badge--muted">
+        {t('currentVersionLabel', { version: PLUGIN_VERSION })}
+      </span>
+    )
+
+  const desc =
+    result?.status === 'update'
+      ? result.releaseUrl
+      : result?.status === 'error'
+        ? t('checkUpdateFailed')
+        : t('updateSourceHint')
+
+  return (
+    <div className="dsd-row dsd-row--last">
+      <div className="dsd-row-info">
+        <div className="dsd-row-label">
+          <span>{t('updateRowTitle')}</span>
+          {badge}
+        </div>
+        <div className="dsd-row-desc">{desc}</div>
+      </div>
+      <div className="dsd-row-control">
+        <div className="dsd-control-group">
+          {result?.status === 'update' ? (
+            <button
+              type="button"
+              className="dsd-btn dsd-btn--primary"
+              onFocus={showFocusOutline}
+              onBlur={clearFocusOutline}
+              onClick={handleOpen}
+            >
+              {t('openRelease')}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="dsd-btn"
+            onFocus={showFocusOutline}
+            onBlur={clearFocusOutline}
+            onClick={handleCopy}
+          >
+            {copied ? t('copied') : t('copyUpdateUrl')}
+          </button>
+          <button
+            type="button"
+            className="dsd-btn"
+            disabled={checking}
+            onFocus={showFocusOutline}
+            onBlur={clearFocusOutline}
+            onClick={() => void handleCheck()}
+          >
+            {checking ? t('checkingUpdate') : t('checkUpdateNow')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function SafeZoneSettingsBody({
@@ -115,6 +241,8 @@ function SafeZoneSettingsBody({
   const valuesRef = useRef(values)
   valuesRef.current = values
 
+  useEffect(() => ensurePageStyles(), [])
+
   useEffect(() => {
     if (form === undefined) return
     if (formSnapshot.status === 'loading' || formSnapshot.loading === true) {
@@ -137,19 +265,13 @@ function SafeZoneSettingsBody({
       for (const spec of FIELDS) {
         const draftKey = `${spec.key}.draft`
         const unitKey = `${spec.key}.unit`
-        if (typeof prev[draftKey] === 'string') {
-          merged[draftKey] = prev[draftKey]
-        }
-        if (prev[unitKey] === 'MB' || prev[unitKey] === 'GB') {
-          merged[unitKey] = prev[unitKey]
-        }
+        if (typeof prev[draftKey] === 'string') merged[draftKey] = prev[draftKey]
+        if (prev[unitKey] === 'MB' || prev[unitKey] === 'GB') merged[unitKey] = prev[unitKey]
       }
       valuesRef.current = merged
       return merged
     })
-    if (Object.keys(snapVals).length === 0) {
-      setNotice(t('noConfig'))
-    }
+    if (Object.keys(snapVals).length === 0) setNotice(t('noConfig'))
   }, [form, formSnapshot, t])
 
   useEffect(() => {
@@ -187,7 +309,7 @@ function SafeZoneSettingsBody({
     const next: Record<string, unknown> = { ...prev, [`${key}.draft`]: raw }
     const spec = FIELDS.find((f) => f.key === key)
     if (spec?.kind === 'bytes' && prev[`${key}.unit`] === undefined) {
-      // 用户没碰单位下拉只改数字时，锁定当时显示的自然单位，防止保存回读后单位跳变
+      // 用户仅编辑数字时锁定当前自然单位，避免保存回读后单位跳变
       next[`${key}.unit`] = unitOf(spec, prev)
     }
     valuesRef.current = next
@@ -260,7 +382,7 @@ function SafeZoneSettingsBody({
           merged[unitKey] = live[unitKey]
           hasNewer = true
         } else if (draftChanged && spec.kind === 'bytes') {
-          // 保存期间只改了数字没碰下拉框：锁定保存前显示用的单位（含隐式自然单位）
+          // 保留在途新数字草稿时同步锁定其绑定单位，保证「数字 × 单位」自洽
           merged[unitKey] = live[unitKey] ?? submittedUnits[spec.key]
         }
       }
@@ -339,49 +461,40 @@ function SafeZoneSettingsBody({
   }
 
   return (
-    <section
-      aria-label={t('settingsTitle')}
-      style={{
-        display: 'grid',
-        gap: '14px',
-        padding: '16px',
-        border: '1px solid var(--dsw-alias-border-l3, #d0d7de)',
-        borderRadius: 'var(--dsw-radius-md, 8px)',
-        background: 'var(--dsw-alias-bg-surface, transparent)',
-      }}
-    >
-      <header>
-        <h3 style={{ margin: 0 }}>{t('settingsTitle')}</h3>
-        <p style={{ margin: '4px 0 0', opacity: 0.75 }}>{t('restartNotice')}</p>
+    <section aria-label={t('settingsTitle')} className="dsd-root">
+      <header className="dsd-header">
+        <h3 className="dsd-title">{t('settingsTitle')}</h3>
+        <p className="dsd-subtitle">{t('restartNotice')}</p>
       </header>
 
       {loading ? (
-        <div>{t('loading')}</div>
+        <div className="dsd-loading">{t('loading')}</div>
       ) : (
         <>
-          {remote === undefined && form === undefined ? <div role="status">{t('remoteUnavailable')}</div> : null}
+          {remote === undefined && form === undefined ? (
+            <div role="status" className="dsd-status">
+              {t('remoteUnavailable')}
+            </div>
+          ) : null}
+
           {FIELDS.map((spec) => {
             const val = displayValueOf(spec, values)
             const unit = unitOf(spec, values)
             const err = errors[spec.key]
             return (
-              <div
-                key={spec.key}
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: '150px minmax(0, 1fr)',
-                  alignItems: 'start',
-                  gap: '6px 12px',
-                }}
-              >
-                <label htmlFor={`dsd-${spec.key}`} style={{ paddingTop: '6px' }}>
-                  {t(spec.label)}
-                </label>
-                <div style={{ display: 'grid', gap: '4px' }}>
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <div key={spec.key} className="dsd-row">
+                <div className="dsd-row-info">
+                  <label htmlFor={`dsd-${spec.key}`} className="dsd-row-label">
+                    {t(spec.label)}
+                  </label>
+                  <div className="dsd-row-desc">{t(spec.hint)}</div>
+                </div>
+                <div className="dsd-row-control">
+                  <div className="dsd-control-group">
                     <input
                       id={`dsd-${spec.key}`}
                       type="text"
+                      className="dsd-input"
                       value={val}
                       aria-label={t(spec.label)}
                       aria-invalid={err !== undefined}
@@ -391,6 +504,7 @@ function SafeZoneSettingsBody({
                     />
                     {spec.kind === 'bytes' ? (
                       <select
+                        className="dsd-select"
                         value={unit}
                         aria-label={t('bytesUnitLabel', { label: t(spec.label) })}
                         onFocus={showFocusOutline}
@@ -402,17 +516,21 @@ function SafeZoneSettingsBody({
                       </select>
                     ) : null}
                   </div>
-                  <small style={{ opacity: 0.75 }}>{t(spec.hint)}</small>
-                  {err !== undefined ? <small role="alert">{err}</small> : null}
+                  {err !== undefined ? (
+                    <small role="alert" className="dsd-error">
+                      {err}
+                    </small>
+                  ) : null}
                 </div>
               </div>
             )
           })}
 
           {dirty ? (
-            <div>
+            <div className="dsd-actions">
               <button
                 type="button"
+                className="dsd-btn dsd-btn--primary"
                 disabled={saving}
                 onFocus={showFocusOutline}
                 onBlur={clearFocusOutline}
@@ -422,18 +540,27 @@ function SafeZoneSettingsBody({
               </button>
             </div>
           ) : null}
-          {notice !== undefined ? <div role="status">{notice}</div> : null}
+
+          {notice !== undefined ? (
+            <div role="status" className="dsd-status">
+              {notice}
+            </div>
+          ) : null}
+
+          <UpdateCheckRow t={t} />
         </>
       )}
     </section>
   )
 }
 
-export function SafeZoneSettings(props: {
-  t?: Translate
-  dependencies?: SafeZoneSettingsDependencies
-  view?: 'config' | 'summary'
-} = {}): ReactElement {
+export function SafeZoneSettings(
+  props: {
+    t?: Translate
+    dependencies?: SafeZoneSettingsDependencies
+    view?: 'config' | 'summary'
+  } = {},
+): ReactElement {
   const t = props.t ?? defaultTranslate
   return (
     <SettingsBoundary fallback={t('renderError')}>
@@ -442,6 +569,7 @@ export function SafeZoneSettings(props: {
   )
 }
 
+/** 客户端插件入口。 */
 export const inject = ['slots', 'locale']
 
 export function apply(ctx: ClientContext): void {
@@ -458,6 +586,12 @@ export function apply(ctx: ClientContext): void {
       ctx.locale.register(NAMESPACE, { zh, en })
     } else {
       console.warn('[dsh-safe-delete] locale.register is unavailable; slot labels may not resolve.')
+    }
+  })
+
+  guarded('styles.inject', () => {
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => ensurePageStyles())
     }
   })
 

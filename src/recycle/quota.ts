@@ -8,33 +8,9 @@ import type { BoundedMeasure } from '../types'
 const REG_COMMAND_TIMEOUT_MS = 5_000
 
 
-/*
- * 回收站每卷上限的缓存。
- *
- * ## 为什么必须缓存（2026-11-04 自检）
- *
- * 每次读注册表要 spawn 两次 `reg.exe`，实测 **162.8ms**。而 `deleteMany`
- * 对**每个文件**判一次配额 —— 删 1000 个文件就是 163 秒，删 5000 个是
- * 13.6 分钟。这正是「大量删除卡顿」，而且是我自己加配额检测时引入的。
- *
- * 上限在运行期不会变（改回收站大小要动系统设置），所以读一次就够了。
- *
- * ## 缓存的是**三态结论**，不是一个数值（2026-11-05 第三轮复审 R02）
- *
- * 旧实现把"成功读到的那些卷的最小值"当成数字缓存下来；某个卷读失败时它只是
- * 被跳过，于是**不完整的结果被永久当成上界**。现在缓存的是 `QuotaLimit`：
- * 记住 `unknown` 是安全的（它不可能变成一个错误的安全结论），记住一个
- * 缺了某个卷的数字则不是。
- */
 /**
- * 配额结论的缓存有效期（2026-11-10 复审 D14）。
- *
- * 上面那段"运行期不会变"说的是**同一瞬间**多次判定要复用 —— 它不该
- * 扩展成"整个进程生命周期都信这个值"。用户可以在 DSH 运行期间改回收站
- * 容量（组策略推送、磁盘管理、cleanmgr 设置），而插件不会热重载。
- *
- * 60 秒的取法：既能把 `deleteMany` 那种「每个文件判一次」的密集判定
- * 压到几次读，又不会让一个旧结论在长任务里一直生效。
+ * 每卷回收站配额结论的 TTL 缓存（60 秒）：避免批量删除重复 spawn `reg.exe`，
+ * 同时确保运行期间系统配额变更能在短时间内生效。缓存对象为完整三态 `QuotaLimit`。
  */
 const QUOTA_CACHE_TTL_MS = 60_000
 let quotaCacheReader: ((key: string) => number | undefined) | undefined
@@ -56,22 +32,7 @@ export function resetQuotaCache(): void {
   quotaCacheLister = undefined
 }
 
-/**
- * 「本机最小的回收站每卷上限」的读取结果。
- *
- * ## 为什么不是一个 `number | null`（2026-11-05 第三轮复审 R02）
- *
- * `null` 表示"读不到"，但它和"只读到了一部分卷"共用了同一个位置 ——
- * 后者在旧实现里被当成**数字**返回：取成功卷中的最小值，然后当成所有卷的上界。
- *
- * | 卷 | 真实上限 | 查询 |
- * |---|---|---|
- * | C | 10 GB | 成功 |
- * | D | 500 MB | 失败 |
- *
- * 结论变成"上界 10 GB"，而 D 盘上的 1 GB 文件其实会被 Windows 永久删除。
- * "成功卷中的最小值"只有在**所有卷都读取成功**时才是全局保守下界。
- */
+/** 本机最小回收站每卷上限的读取结果：仅当全部卷都读取成功时才返回 `known`，否则返回 `unknown`。 */
 export type QuotaLimit =
   | { kind: 'known'; bytes: number }
   | { kind: 'unknown'; reason: string }
@@ -89,12 +50,7 @@ function quotaLimitBytes(
   readCapacity: (volumeKey: string) => number | undefined,
   listKeys: () => string[],
 ): QuotaLimit {
-  /*
-   * TTL 之外的结论不可信（2026-11-10 复审 D14）。
-   *
-   * 命中的前提是**同一个 reader**、**同一个 lister**，且缓存还没过期。
-   * 时间一到就重读注册表 —— 用户可能刚在磁盘管理里改了容量。
-   */
+  // 仅当 reader/lister 一致且未超过 TTL 时复用缓存，到期重读注册表。
   const cacheFresh = Date.now() - quotaCacheAt < QUOTA_CACHE_TTL_MS
   if (
     cacheFresh &&
@@ -153,45 +109,17 @@ function quotaLimitBytes(
   return remember({ kind: 'known', bytes: (smallestMb ?? 0) * 1024 * 1024 })
 }
 
-/**
- * 单个文件的配额判定结果（三态）。
- *
- * ## 为什么要三态（2026-11-05 第二轮复审 R01/R02）
- *
- * 旧实现返回 `string | undefined`，`undefined` 同时表示「文件没超」和
- * 「上限读不到」——两者的安全含义完全相反：
- *
- *   - 没超 → 可以静默进回收站；
- *   - 上限读不到 → **不知道**会不会被永久删除。
- *
- * 同一份语义压缩让上层无法正确措辞，也无法正确决策。现在分开。
- */
+/** 单个目标的回收站配额三态结论：`within`（确认未超）、`over`（确认超限）、`unknown`（无法确认，按风险处理）。 */
 export type QuotaAssessment =
   | { status: 'over'; reason: string }
   | { status: 'within' }
   | { status: 'unknown'; reason: string }
 
 /**
- * 评估一个目标相对回收站上限的风险。
+ * 评估目标大小相对 Windows 回收站每卷上限的风险。
  *
- * ## `sizeIsLowerBound`（R01）
- *
- * 回收站模式跳过目录的递归统计，只量顶层（`shallowBytes`）。那是一个**下界**：
- * 嵌套深处的 20 GB 文件不会体现在里面。所以：
- *
- * - 下界已经超过上限 → 确定 over（实际只会更大）；
- * - 下界没超、但真实大小未知 → **unknown**，按风险处理；
- * - 只有能确认完整大小（单文件、或安全区模式的递归统计）才给 within。
- *
- * 这条把「目录只量顶层」从**静默漏检**变成**显式不确定**：前者不会有人发现，
- * 后者会走审批。
- *
- * @param sizeBytes 已知大小（字节）。
- * @param options.sizeIsLowerBound 该大小只是下界（目录内容未完整统计）。
- * @param options.platform 平台（测试注入）。
- * @param options.readCapacityMb 卷容量读取替身。
- * @param options.listVolumeKeys 列卷替身。
- * @returns 三态判定。
+ * 当 `sizeIsLowerBound` 为真（目录仅量顶层）且下界未超限时：若提供了 `measureBounded`，
+ * 执行一次有界早退枚举得出确定结论；否则显式返回 `unknown` 交由审批处理。
  */
 export function assessQuota(
   sizeBytes: number,
@@ -246,12 +174,7 @@ export function assessQuota(
   }
 
   if (options.sizeIsLowerBound === true) {
-    /*
-     * 下界不足以判定时，允许调用方补一次有界枚举把它变成确定结论（2026-11-08）。
-     *
-     * 这条分支是「目录在 never 策略下永远删不掉」的出口：
-     * exact → 真值比较；over → 已经确定超了；incomplete → 仍然是 unknown。
-     */
+    // 下界不足以判定时，用有界枚举升级为确定结论（exact / over / incomplete）。
     const measure = options.measureBounded
     if (measure !== undefined) {
       const measured = measure(limitBytes)

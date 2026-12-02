@@ -2,9 +2,16 @@
   "name": "dsh-safe-delete",
   "version": "3.0.0",
   "author": "fsk2142",
-  "private": true,
   "type": "module",
-  "description": "Reversible deletion for DeepSeek Harness: shell deletes are intercepted, dangerous paths need in-UI approval, and all deletions go directly to the system recycle bin.",
+  "description": "DeepSeek Harness 安全删除保护插件（拦截裸 shell 删除、保护启动关键文件、统一移入系统回收站并支持大额删除确认）",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "safe-delete",
+    "recycle-bin"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -27,6 +34,7 @@
       "default": "./lib/tools.js"
     },
     "./client": "./lib/client.js",
+    "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
@@ -51,6 +59,21 @@
     "dsh": ">=0.2.0-rc.2"
   },
   "dsh": {
+    "compatibility": {
+      "dsh": ">=0.2.2-rc.1 || >=0.2.2-0 || >=0.2.3-0 || >=0.2.4-0 || >=0.3.0-0 || >=1.0.0-0",
+      "dshReleases": {
+        "0.2.1-rc.2": "compatible",
+        "0.2.1-rc.3": "compatible",
+        "0.2.2-rc.1": "compatible",
+        "0.2.2-rc.2": "compatible",
+        "0.2.2-rc.3": "compatible",
+        "0.2.2-rc.4": "compatible",
+        "0.2.2-rc.5": "compatible",
+        "0.2.3-alpha.1": "compatible",
+        "0.2.3-alpha.2": "compatible",
+        "0.2.3-alpha.3": "compatible"
+      }
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
@@ -60,14 +83,13 @@
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-api-remotes"
-      ]
+      ],
+      "immediately": true
     },
-    "compatibility": {
-      "dshReleases": {
-        "0.2.1-rc.2": "compatible",
-        "0.2.1-rc.3": "compatible"
-      }
-    }
+    "icon": "./icon.svg"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsdown",

@@ -29,5 +29,16 @@
   "confirmFileCountHint": "Ask before deleting more than this many entries at once. 0 = off.",
   "confirmBytesLabel": "Confirm above total size",
   "confirmBytesHint": "Ask before deleting more than this total size at once. 0 = off.",
-  "bytesUnitLabel": "{label} unit"
+  "bytesUnitLabel": "{label} unit",
+  "updateRowTitle": "Version Check & Quick Update",
+  "updateSourceHint": "GitHub Releases · fsk2142/dsh-safe-delete",
+  "currentVersionLabel": "v{version}",
+  "latestBadge": "✓ v{version} Up to date",
+  "newVersionBadge": "New version v{version}",
+  "checkUpdateFailed": "Check failed; try again later",
+  "checkUpdateNow": "Check Updates",
+  "checkingUpdate": "Checking…",
+  "copyUpdateUrl": "Copy Update Link",
+  "copied": "Copied",
+  "openRelease": "View Release"
 }

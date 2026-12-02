@@ -1,11 +1,11 @@
 /**
- * DeepSeek Harness 安全删除插件入口（v3.0.0 纯回收站架构）。
+ * DeepSeek Harness 安全删除插件入口（纯系统回收站架构）。
  *
  * - 拦截裸 shell / run_code / terminal_send 中的删除命令，引导改用 `safe_delete`；
  * - 拦截对 DSH 启动关键文件（profile 清单、补丁层、lockfile、node_modules）的写入；
  * - `safe_delete` 统一将目标移入系统回收站，配合路径分级、条目/大小确认阈值、
  *   回收站永久删除策略与配额三态检查，以及调用级 WeakMap TOCTOU 快照校验；
- * - 启动及状态查询时检测 v2.x 遗留安全区目录（`<stateDir>/items/`），绝不静默丢弃旧数据。
+ * - 启动及状态查询时检测历史遗留安全区目录（`<stateDir>/items/`），绝不静默丢弃旧数据。
  */
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'

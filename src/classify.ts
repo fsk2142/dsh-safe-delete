@@ -118,14 +118,7 @@ function joinLike(parent: string, child: string): string {
 }
 
 /**
- * 路径规范化 + Windows/APFS 风格的大小写归一。
- *
- * 这是"两个路径是否指同一位置"的唯一正确实现。`store.ts` 与
- * `delete-core.ts` 都需要它（2026-11-01 审查 SD-06：它们此前各自用
- * 区分大小写的 `startsWith`，在 Windows 上能被大写路径绕过）。
- *
- * @param p 任意路径。
- * @returns 规范化后的绝对路径（Windows 与默认 APFS 语义下统一小写）。
+ * 路径规范化与大小写归一（Windows / APFS 语义统一小写，供全项目路径边界比较复用）。
  */
 export function normalize(p: string): string {
   const windowsSyntax = process.platform === 'win32' || isWindowsPathSyntax(p)
@@ -180,18 +173,7 @@ function isUnder(child: string, parent: string): boolean {
   const c = normalize(child)
   const p = normalize(parent)
   if (c === p) return true
-  /*
-   * ## 盘根要去掉重复的分隔符（2026-11-01 审查 SD-23 时发现）
-   *
-   * `path.resolve('C:\\')` 是 `C:\`（**已带**尾分隔符）。直接拼
-   * `p + path.sep` 得到 `C:\\`，于是 `C:\home-dir` 不以它开头 ——
-   * 盘根被判成"不包含任何东西"。
-   *
-   * 实测：`isUnder('C:\home-dir', 'C:\')` 为 false，
-   * 所以删整个 C 盘不会被判为包含安装目录/家目录。
-   *
-   * 现在先归一化尾分隔符再拼。
-   */
+  // 盘根路径本身已带尾分隔符（如 `C:\`），避免拼出重复分隔符导致 `startsWith` 失配。
   const prefix = /[\\/]$/.test(p) ? p : p + (p.includes('\\') ? '\\' : '/')
   return c.startsWith(prefix)
 }
@@ -298,36 +280,12 @@ export function classifyPath(absPath: string, env: ClassifyEnv): Classification 
   // 1. 安全区自身：永不允许被删除；删除其祖先也会一并抹掉可恢复条目。
   if (isUnder(target, safeZone) || isUnder(safeZone, target)) return 'protected'
 
-  /*
-   * 2. 安装目录与 node_modules：**必须在临时目录豁免之前**。
-   *
-   * 原来的顺序是"临时目录 → 安装目录 → node_modules"，于是只要安装目录或
-   * 某个 `node_modules` 恰好位于 `%TEMP%` 之下（便携安装、CI 容器、
-   * `npm install` 到临时目录都很常见），就会被前面的豁免短路成 `free`，
-   * 一次误删就能让 DSH 起不来。
-   *
-   * 保护规则优先于便利规则 —— 这个顺序没有取舍空间。
-   */
-  /*
-   * ## 祖先也要保护（2026-11-01 审查 SD-23）
-   *
-   * 第一版只判断 `isUnder(target, installDir)` —— 即目标**在**安装目录里。
-   * 但反过来同样危险：目标是安装目录的**祖先**时，移动它会把整个安装内容
-   * 一起搬走。
-   *
-   * 隔离验证：`installDir = <workspace>/application/bin`，目标
-   * `<workspace>/application` 被判为 `free` —— 而移动它会把 `bin/` 连同
-   * DSH 一起搬走。
-   */
+  // 2. 安装目录、`dshHome` 祖先与 `node_modules` 必须在临时目录豁免之前判定；
+  // 含安装目录或 `dshHome` 的祖先路径一并归入 `protected`，避免整目录搬移破坏运行环境。
   if (env.installDir !== undefined && env.installDir !== '') {
     if (isUnder(target, env.installDir)) return 'protected'
-    // 反方向：目标包含安装目录 → 移动它等于移动安装内容。
     if (isUnder(env.installDir, target)) return 'protected'
   }
-  /*
-   * 安全区根同理：目标是 `dshHome` 的祖先时，移动它会连安全区一起搬走 ——
-   * 那会让所有可恢复的条目一起消失。
-   */
   if (isUnder(dshHome, target)) return 'protected'
   if (hasNodeModulesSegment(target)) return 'protected'
 

@@ -40,18 +40,7 @@ export type RecycleManyOutcome =
        * 字符串拼结构化数据，路径里一旦含分隔符就会截断。
        */
       failedPaths?: string[]
-      /**
-       * 确实已移入回收站的原始路径。
-       *
-       * ## 为什么必须单独给（2026-11-05 复审 A05）
-       *
-       * 只知道「哪些失败了」不够：`SHFileOperationW` 允许**部分完成**
-       * （返回非零或 `fAnyOperationsAborted` 时，前面几条可能已经移走）。
-       * 调用方拿到 `ok:false` 就整批回落到安全区，于是已经进回收站的路径
-       * 会报 "not found"，用户看到「回落安全区」而实际一部分在回收站。
-       *
-       * 有了这份清单，调用方可以对**每条**路径说清去向。
-       */
+      /** 经逐条复核确认已移入回收站的原始路径（支持部分完成场景的精确追踪）。 */
       succeededPaths?: string[]
     }
   | {
@@ -59,16 +48,7 @@ export type RecycleManyOutcome =
       reason: string
       recycled: number
       unsupported?: boolean
-      /**
-       * 这次调用**根本没有碰 shell**（熔断短路 / 平台不支持）。
-       *
-       * ## 为什么必须与 UNKNOWN 分开（2026-11-18 用户事故）
-       *
-       * 「shell 跑过了、但没回报这条路径的去向」是真 unknown：文件可能在
-       * 回收站里，也可能还在原地。而「熔断短路」是**确定没做** —— 一个字节
-       * 都没动过。把后者也叫 unknown，用户就会去查容量、权限、junction，
-       * 全是无关的地方。
-       */
+      /** 本次调用未触及系统 shell（熔断短路或平台不支持），与「执行后去向不明」严格区分。 */
       notAttempted?: boolean
       /** 具体是因为熔断短路（不是平台不支持）。 */
       skippedByBreaker?: boolean
@@ -114,12 +94,10 @@ export function canRecycle(): boolean {
   return process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
 }
 
-/** 调用外部命令的统一超时（毫秒）。 */
+/** 调用外部回收命令的统一超时（毫秒）。 */
 const COMMAND_TIMEOUT_MS = 20_000
 
-/** 注册表查询超时（毫秒）。策略读取不能无限期阻塞删除链路。 */
-
-
+/** 将单个路径移入系统回收站；失败时返回原因，调用方绝不可降级为永久删除。 */
 export function moveToSystemRecycleBin(absPath: string): RecycleOutcome {
   // 熔断：连续失败已达阈值时立刻返回，不再逐个等超时。
   if (recycleIsTripped()) {
@@ -676,14 +654,7 @@ export async function recycleManyToSystemBin(absPaths: readonly string[]): Promi
      */
     const timeout = Math.max(COMMAND_TIMEOUT_MS, 5_000 + 400 * absPaths.length)
 
-    /*
-     * ## 异步执行，不阻塞宿主（2026-11-04 审查 Critical-3）
-     *
-     * `execFileSync` 会把 DSH 宿主进程整个卡住：1 万条按 162ms/项 ≈ 27 分钟，
-     * 期间模型和界面都动不了。这正是 2026-10-30 那起事故的形态。
-     *
-     * 用回调版包成 Promise：宿主事件循环照常转，只让这次删除自己等。
-     */
+    // 异步执行，避免大批量删除阻塞宿主事件循环。
     await new Promise<void>((resolve, reject) => {
       execFile(
         'powershell.exe',
@@ -706,22 +677,7 @@ export async function recycleManyToSystemBin(absPaths: readonly string[]): Promi
     })
 
     const parsed = parseRecycleManyOutput(readFileSync(resultPath, 'utf8'))
-    /*
-     * ## 部分成功也照实报告（2026-11-04 审查 Important-7）
-     *
-     * 上一版把 `fail > 0` 当整体失败，调用方于是回落到安全区并把**全部**路径
-     * 再处理一遍 —— 已经进回收站的那些会报 "not found"，用户看到的是
-     * 「删除 1 条」而实际 99 条已在回收站里。
-     *
-     * 现在：只要有成功的就按成功返回，末位附上失败明细，让调用方只处理
-     * 真正没做成的那些。
-     *
-     * ## 计数对不上时不能报成功（2026-11-05 复审 A05）
-     *
-     * 脚本声称移走了 N 条、逐条清单却不是 N 条 —— 协议坏了。那种"看起来成功"
-     * 的计数会写进审计，而审计最不该骗人。此时按失败处理（保守方向），
-     * 并把**逐条清单**交给调用方，让它只对确定还在原处的条目回落安全区。
-     */
+    // 协议一致性检查：脚本报告的成功计数与逐条复核清单不符时按失败保守处理。
     if (parsed.inconsistent) {
       recordRecycleFailure()
       return {
@@ -755,10 +711,7 @@ export async function recycleManyToSystemBin(absPaths: readonly string[]): Promi
       ok: false,
       recycled: 0,
       reason: `${parsed.fail} item(s) could not be recycled${detail}`,
-      /*
-       * 即使 `ok=false`，也可能有个别条目真的移走了（脚本的逐条复核会告诉我们）。
-       * 不交出去的话，调用方会把它们再次交给安全区，然后对着 "not found" 报错。
-       */
+      // 即使整体失败，也如实透出逐条复核中已移入回收站或确认失败的路径清单。
       ...(parsed.succeededPaths.length === 0 ? {} : { succeededPaths: parsed.succeededPaths }),
       ...(parsed.failedPaths.length === 0 ? {} : { failedPaths: parsed.failedPaths }),
     }
@@ -775,21 +728,3 @@ export async function recycleManyToSystemBin(absPaths: readonly string[]): Promi
     }
   }
 }
-
-/**
- * 「删除会被系统永久执行」的三种状态。
- *
- * ## 为什么不是一个布尔（2026-11-05 第二轮复审 R02）
- *
- * 旧实现只有一个 `risky: boolean`，于是把三种不同的情况压成了两种：
- *
- * | 事实 | 旧值 | 正确语义 |
- * |---|---|---|
- * | 读到策略，值为 1 | risky | **risky** |
- * | 读到策略，值为 0 / 未设置 | safe | **safe** |
- * | 读注册表抛错 / 值解析不了 | safe | **unknown** ← 错的 |
- *
- * `risky: false` 的下游动作是「不问，直接进回收站」。把「无法确认」也报成
- * false，等于保护性检查**只是停止保护** —— 不抛错、不打日志，正是本插件
- * 反复被咬的那种静默失效。
- */
