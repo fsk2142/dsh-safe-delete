@@ -1,6 +1,6 @@
 {
   "name": "dsh-safe-delete",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "author": "fsk2142",
   "type": "module",
   "description": "DeepSeek Harness 安全删除保护插件（拦截裸 shell 删除、保护启动关键文件、统一移入系统回收站并支持大额删除确认）",
