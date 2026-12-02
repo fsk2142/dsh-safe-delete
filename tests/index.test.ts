@@ -111,7 +111,7 @@ describe('apply', () => {
     expect(decision.kind).toBe('ask')
     expect(decision.reason).toMatch(/some-file\.txt/)
     // 卡片要说明这是进安全区、可取回，而不是永久删除。
-    expect(decision.reason).toMatch(/safe zone/i)
+    expect(decision.reason).toMatch(/recycle bin/i)
   })
 
   it('does not ask when safe_delete targets an ordinary workspace path', async () => {

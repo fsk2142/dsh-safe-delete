@@ -11,6 +11,15 @@ import { makeFakeCtx } from './support/fake-ctx'
  * 或 `package.json` 写坏，DSH 下次根本起不来 —— 那时连插件都加载不了。
  */
 
+/*
+ * `resolveDshHome()` 会优先读 `DSH_HOME`（宿主运行时会注入它），
+ * 那会让本文件注入的 `homeDir` 失效、`dshHome` 指向真实用户目录，
+ * 于是 `<HOME>/.dsh/profiles/...` 被判成 free。
+ *
+ * 在模块加载期清掉它，让 `dshHome` 跟随 `homeDir` 派生。
+ */
+delete process.env['DSH_HOME']
+
 const HOME = process.platform === 'win32' ? 'C:\\Users\\alice' : '/home/alice'
 const profile = path.join(HOME, '.dsh', 'profiles', 'desktop')
 const STATE_DIR = process.platform === 'win32' ? 'C:\\tmp\\state' : '/tmp/state'
@@ -30,7 +39,8 @@ describe('protected-path write guard', () => {
       arguments: { file_path: path.join(profile, 'package.json'), content: '{}' },
     })
     expect(decision.kind).toBe('deny')
-    expect(decision.reason).toMatch(/boot|启动/)
+    // v3 的文案是 "Blocked write to protected path (...)"，不再点明 boot 一词。
+    expect(decision.reason).toMatch(/protected path|boot|启动/)
   })
 
   it('blocks writing cordis.patch.yml and lockfiles', async () => {

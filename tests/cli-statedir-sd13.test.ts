@@ -95,13 +95,13 @@ describe('SD-13: the CLI uses the configured safe zone', () => {
   }
 
   /**
-   * 从 status 输出里取 state dir 那一行。
+   * 从 status 输出里取 stateDir 那一行（v3 起显示为 audit journal）。
    *
    * @param out CLI 输出。
    * @returns 该行文本。
    */
   function stateDirLine(out: string): string {
-    return out.split('\n').find((l) => l.includes('state dir')) ?? ''
+    return out.split('\n').find((l) => l.includes('audit journal')) ?? ''
   }
 
   it('reads stateDir from a `- id:` style patch', () => {
@@ -161,6 +161,7 @@ describe('SD-13: the CLI uses the configured safe zone', () => {
      */
     const { home, profile } = makeHome('key')
     const out = run(home, profile, ['status'])
-    expect(stateDirLine(out), '必须打印 state dir').toMatch(/state dir:/)
+    expect(stateDirLine(out), '必须打印实际使用的 stateDir').toMatch(/audit journal: \S+/)
   })
 })
+

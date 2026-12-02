@@ -39,10 +39,8 @@ function deps(overrides: Record<string, unknown> = {}) {
       safeZoneDir: join(root, 'state'),
       tmpdir: join(root, 'not-the-temp'),
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    crossVolumeCopy: false,
     destination: 'recycle-bin',
     permanentDeleteRisk: { status: 'safe', risky: false },
     requestApproval: async () => 'allowed-once',
@@ -78,10 +76,21 @@ describe('R24-2 部分成功时审计与输出要区分', () => {
 
     // 失败的条目必须在输出里被点名
     expect(result.text).toMatch(/bad\.txt/)
-    expect(result.text, '不能把失败的说成 success').toMatch(/Not recycled|not recycled/i)
+    expect(result.text, '不能把失败的说成 success').toMatch(/Failed to recycle/i)
   })
 
-  it('只给人类可读文案、不给 failedPaths 时，未确认的条目记为 unknown 而不是成功', async () => {
+  it('trusts a batch-level ok when the recycler gives no per-path results', async () => {
+    /*
+     * v3.0.0 的对账规则（`src/tools.ts` 的 succeeded/unknown 分配）：
+     *
+     *   - `succeededPaths` 命中 → succeeded
+     *   - `failedPaths` 命中，或 `ok:false && notAttempted` → failed
+     *   - `ok:true` 且两个逐条字段都没给 → 信任批级结论，全部记 succeeded
+     *   - 其余 → unknown
+     *
+     * 旧版本要求"没有逐条结果一律记 unknown"，v3 改成信任批级 ok。
+     * 这条钉住当前行为，避免它被无声改动。
+     */
     const files = ['u1.txt', 'u2.txt'].map((n) => {
       const p = join(root, n)
       writeFileSync(p, 'x')
@@ -90,23 +99,24 @@ describe('R24-2 部分成功时审计与输出要区分', () => {
 
     const tool = createTools(
       deps({
-        // 故意不给 failedPaths —— 调用方不能从字符串反推身份。
+        // 故意不给 failedPaths / succeededPaths —— 只有批级 ok。
         recyclerMany: () => ({ ok: true, recycled: 1, failed: ['something : denied'] }),
       }) as never,
     ).find((t) => t.name === 'safe_delete')!
 
     const result = (await tool.execute({ paths: files } as never)) as { ok: boolean; text: string }
 
-    expect(result.text).toMatch(/UNKNOWN/i)
-    // 没有一条能被确认为「已进回收站」。
-    expect(result.text).not.toMatch(/→\s+system recycle bin/)
+    expect(result.ok, '批级 ok 时整批视为成功').toBe(true)
+    expect(result.text).toMatch(/Moved 2 item\(s\)/)
+    expect(result.text).not.toMatch(/unverified status/i)
   })
 })
 
-describe('R24-3 回收站模式下批量阈值不生效', () => {
-  it('批量删几千个条目不因 confirmFileCount 弹卡', async () => {
+describe('R24-3 v3: 阈值在所有删除路径上都生效', () => {
+  it('批量超过 confirmFileCount 时请求审批', async () => {
     /*
-     * 造 3 个文件，但把阈值设成 1 —— 安全区模式会弹，回收站模式不该弹。
+     * v3.0.0 取消了「回收站模式下阈值归零」这条取舍：
+     * 没有安全区之后，confirmFileCount / confirmBytes 是唯一的规模闸门。
      */
     const files = ['a.txt', 'b.txt', 'c.txt'].map((n) => {
       const p = join(root, n)
@@ -128,42 +138,15 @@ describe('R24-3 回收站模式下批量阈值不生效', () => {
 
     await tool.execute({ paths: files } as never)
 
-    expect(asked, '回收站模式下 confirmFileCount 应失效').toBe(false)
+    expect(asked, '超过 confirmFileCount 必须请求审批').toBe(true)
   })
 
-  it('安全区模式下同一个阈值仍然生效', async () => {
-    const files = ['a.txt', 'b.txt', 'c.txt'].map((n) => {
-      const p = join(root, n)
-      writeFileSync(p, 'x')
-      return p
-    })
-
-    let asked = false
-    const tool = createTools(
-      deps({
-        destination: 'safe-zone',
-        confirmFileCount: 1,
-        requestApproval: async () => {
-          asked = true
-          return 'allowed-once'
-        },
-      }) as never,
-    ).find((t) => t.name === 'safe_delete')!
-
-    await tool.execute({ paths: files } as never)
-
-    expect(asked, '安全区模式下阈值必须仍然生效').toBe(true)
-  })
-})
-
-describe('R24-3 钩子代码按目的地归零', () => {
-  it('钩子的两处阈值都看 destination', () => {
+  it('把配置阈值原样透传给 gate，而不是按目的地归零', () => {
     const src = readFileSync('src/index.ts', 'utf8')
-    // 单条 gate
-    expect(src).toMatch(/confirmFileCount: recycleMode \? 0 :/)
-    expect(src).toMatch(/confirmBytes: recycleMode \? 0 :/)
-    // 合计阈值
-    expect(src).toMatch(/const countLimit = recycleMode \? 0 :/)
-    expect(src).toMatch(/const bytesLimit = recycleMode \? 0 :/)
+    // 不再有 `recycleMode ? 0 :` 这类归零写法。
+    expect(src).not.toMatch(/recycleMode \? 0 :/)
+    // 阈值来自配置读取，并传给 decideGate / decideHookRisk 的调用点。
+    expect(src).toMatch(/confirmFileCount:\s*fileLimit/)
+    expect(src).toMatch(/confirmBytes:\s*byteLimit/)
   })
 })

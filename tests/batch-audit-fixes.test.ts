@@ -32,10 +32,8 @@ function deps(base: ReturnType<typeof fixture>, over: Partial<ToolDeps> = {}): T
   return {
     stateDir: base.state,
     env: base.env,
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    autoPrune: false,
     requestApproval: async () => 'allowed-once',
     ...over,
   }
@@ -74,17 +72,13 @@ describe('deleteMany audit fixes', () => {
     writeFileSync(a, 'approved a')
     writeFileSync(b, 'approved b')
     const snapshot: DeleteExecutionSnapshot = {
-      destination: 'recycle-bin',
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
-      crossVolumeCopy: false,
       targets: [a, b].map((target) => captureTargetSnapshot(target, describeTarget(target))!),
       gateApproved: true,
       recycleRiskApproved: true,
     }
     const tool = safeDelete(deps(base, {
-      destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       executionSnapshot: () => snapshot,
       recyclerMany: (async () => {
@@ -104,7 +98,7 @@ describe('deleteMany audit fixes', () => {
     const result = await tool.execute({ paths: [a, b] })
 
     expect(result.ok).toBe(false)
-    expect(result.error).toMatch(/changed|approval/i)
+    expect(result.error).toMatch(/Failed to recycle.*kept untouched/i)
     expect(existsSync(a)).toBe(false)
     // v3 没有安全区可回落：替换对象必须原样留在原地。
     expect(readFileSync(b, 'utf8')).toBe('replacement object')
@@ -120,7 +114,6 @@ describe('deleteMany audit fixes', () => {
     writeFileSync(a, 'approved a')
     writeFileSync(b, 'approved b')
     const tool = safeDelete(deps(base, {
-      destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       recyclerMany: async () => {
         if (partial) rmSync(a)
@@ -139,7 +132,7 @@ describe('deleteMany audit fixes', () => {
     const result = await tool.execute({ paths: [a, b] })
 
     expect(result.ok).toBe(false)
-    expect(result.error).toMatch(/changed|identity|fallback/i)
+    expect(result.error).toMatch(/Failed to recycle.*kept untouched/i)
     expect(readFileSync(b, 'utf8')).toBe('replacement object')
   })
 
@@ -151,7 +144,6 @@ describe('deleteMany audit fixes', () => {
     writeFileSync(recycled, 'x')
     writeFileSync(fallback, 'x')
     const tool = safeDelete(deps(base, {
-      destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       recyclerMany: () => {
         rmSync(recycled)
@@ -178,7 +170,6 @@ describe('deleteMany audit fixes', () => {
     writeFileSync(files[1]!, '123456')
     writeFileSync(files[2]!, '1234567')
     const tool = safeDelete(deps(base, {
-      destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       recyclerMany: () => {
         rmSync(files[0]!)

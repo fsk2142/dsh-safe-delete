@@ -31,6 +31,8 @@ vi.mock('../src/recycle', async () => {
   return {
     ...actual,
     detectPermanentDeleteRisk: () => ({
+      // v3 用三态 status 判定；只给 risky 会让 undefined 被当成 unknown 风险。
+      status: riskyState.risky ? 'risky' : 'safe',
       risky: riskyState.risky,
       ...(riskyState.risky ? { reason: 'NoRecycleFiles is enabled' } : {}),
     }),
@@ -44,29 +46,27 @@ beforeEach(() => {
   riskyState.risky = false
 })
 
-function setup(destination: 'safe-zone' | 'recycle-bin', policy: 'ask' | 'never') {
+function setup(policy: 'ask' | 'never') {
   const ctx = makeFakeCtx({ approvalPolicy: policy })
   apply(ctx as never, {
     homeDir: 'C:/integration-home',
     stateDir: process.platform === 'win32' ? 'C:/integration-home/state' : '/tmp/dsd-integration-state',
-    autoPrune: false,
-    deleteDestination: destination,
   })
   return ctx
 }
 
-async function patternVerdict(policy: 'ask' | 'never', destination: 'safe-zone' | 'recycle-bin') {
-  const ctx = setup(destination, policy)
+async function patternVerdict(policy: 'ask' | 'never') {
+  const ctx = setup(policy)
   return ctx.preExecute({
     name: 'safe_delete',
     arguments: { root: 'C:/integration-work', match: '*.tmp' },
   })
 }
 
-describe('pattern 的 never 处理（2026-11-05 复审后）', () => {
-  it('无策略风险时，never + recycle-bin 仍然拒绝', async () => {
+describe('pattern 的 never 处理（v3 单一去向）', () => {
+  it('无策略风险时，never + pattern 仍然拒绝', async () => {
     riskyState.risky = false
-    const verdict = await patternVerdict('never', 'recycle-bin')
+    const verdict = await patternVerdict('never')
 
     /*
      * 关键点不是「策略没开就安全」，而是「目标大小在审批前未知」——
@@ -76,17 +76,20 @@ describe('pattern 的 never 处理（2026-11-05 复审后）', () => {
     expect(verdict.reason ?? '').toMatch(/never/i)
   })
 
-  it('有策略风险时，never + recycle-bin 也必须拒绝', async () => {
+  it('有策略风险时，never + pattern 也必须拒绝', async () => {
     riskyState.risky = true
-    const verdict = await patternVerdict('never', 'recycle-bin')
+    const verdict = await patternVerdict('never')
 
     expect(verdict.kind, '确定会永久删除时必须拒绝').toBe('deny')
-    expect(verdict.reason ?? '').toMatch(/NoRecycleFiles|permanent/i)
+    // v3 的 deny 文案是"Refused under never approval policy (...)"，
+    // 不再重复 provider 的原始 reason 文案。
+    expect(verdict.reason ?? '').toMatch(/never|recoverability/i)
   })
 
-  it('never + safe-zone 始终放行', async () => {
+  it('ask 策略下仍然询问，而不是静默执行', async () => {
     riskyState.risky = false
-    const verdict = await patternVerdict('never', 'safe-zone')
-    expect(verdict.kind).toBe('allow')
+    const verdict = await patternVerdict('ask')
+    expect(verdict.kind).toBe('ask')
   })
 })
+

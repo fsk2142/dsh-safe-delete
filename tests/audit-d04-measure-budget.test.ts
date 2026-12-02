@@ -62,18 +62,23 @@ describe('D04：预算必须按次调用建立，不能跨调用复用', () => {
 
   it('the tool deps expose a factory rather than one shared closure', () => {
     /*
-     * 静态断言：`createTools` 的依赖里不该再出现
-     * `measureBounded: createSharedMeasure()`（apply 时求值一次）。
-     * 这条在修复前是红的 —— 而那正是缺陷的形态。
+     * 静态断言：`createTools` 的依赖里必须传**工厂** `makeMeasureBounded: () => ...`，
+     * 而不是一次性求值的闭包；否则预算会被整进程复用。
+     *
+     * v3 的写法是 `makeMeasureBounded: () => createSharedMeasure()`（P2-8 修复）。
      */
     const src = readFileSync('src/index.ts', 'utf8')
-    const calls = [...src.matchAll(/measureBounded: createSharedMeasure\(\)/g)]
-    // 只允许出现在**每次调用**内部（hook、commandAdapter），不允许出现在 apply 的 createTools 里。
-    const createToolsBlock = src.slice(src.indexOf('createTools({'), src.indexOf('})', src.indexOf('createTools({')))
+    const factoryCalls = [...src.matchAll(/makeMeasureBounded:\s*\(\)\s*=>\s*createSharedMeasure\(\)/g)]
+    expect(factoryCalls.length, 'apply 必须按调用新建预算').toBeGreaterThan(0)
+
+    // createTools 收到的必须是工厂，不能是已经求值的闭包。
+    const createToolsAt = src.indexOf('createTools({')
+    expect(createToolsAt, '应能找到 createTools 调用').toBeGreaterThan(0)
+    const createToolsBlock = src.slice(createToolsAt, src.indexOf('})', createToolsAt))
     expect(createToolsBlock, 'apply 里的 createTools 不该收到一次性闭包').not.toMatch(
-      /measureBounded: createSharedMeasure\(\)/,
+      /measureBounded:\s*createSharedMeasure\(\)/,
     )
-    expect(calls.length, '其他地方仍然可以按调用新建').toBeGreaterThan(0)
+    expect(createToolsBlock, 'apply 里的 createTools 应收到工厂').toMatch(/makeMeasureBounded:/)
   })
 
   it.runIf(process.platform === 'win32')('a directory delete still measures after the plugin has been alive a while', async () => {
@@ -88,7 +93,6 @@ describe('D04：预算必须按次调用建立，不能跨调用复用', () => {
     const tool = createTools({
       stateDir,
       env: { home: root, workdir: root, dshHome: root, safeZoneDir: stateDir },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',

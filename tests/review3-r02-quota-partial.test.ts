@@ -182,10 +182,8 @@ describe('R02：三态配额真的接在回收站路径上', () => {
           safeZoneDir: join(root, 'state'),
           tmpdir: join(root, 'not-the-temp'),
         },
-        retentionDays: 1,
         confirmFileCount: 0,
         confirmBytes: 0,
-        crossVolumeCopy: false,
         destination: 'recycle-bin',
         permanentDeleteRisk: { status: 'safe', risky: false },
         requestApproval: async (text: string) => {

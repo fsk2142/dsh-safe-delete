@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs'
 
 import { describe, expect, it } from 'vitest'
 
-const raw = readFileSync('src/recycle.ts', 'utf8')
+const raw = readFileSync('src/recycle/platform.ts', 'utf8')
 
 /* 剔掉注释再断言：注释里会引用旧写法作为反面教材。 */
 const src = raw
@@ -55,3 +55,4 @@ describe('路径不得插值进脚本正文', () => {
     expect(src).toMatch(/Get-Content -LiteralPath \$listPath/)
   })
 })
+

@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs'
 
 import { describe, expect, it } from 'vitest'
 
-const raw = readFileSync('src/recycle.ts', 'utf8')
+const raw = readFileSync('src/recycle/platform.ts', 'utf8')
 
 /*
  * 先剔掉注释再断言。
@@ -65,3 +65,4 @@ describe('单路径回收不使用 shell 动词', () => {
     expect(src).toMatch(/DSD_RECYCLE_TARGET/)
   })
 })
+

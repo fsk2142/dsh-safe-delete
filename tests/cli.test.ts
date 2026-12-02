@@ -50,9 +50,12 @@ describe('cli', { timeout: 30_000 }, () => {
     expect(run([], scratchDir('dsd-cli-'))).toMatch(/usage/i)
   })
 
-  it('lists an empty safe zone', () => {
-    // 全新的 home：安全区里什么都没有。
-    expect(run(['list'], scratchDir('dsd-cli-'))).toMatch(/empty/i)
+  it('reports an empty journal instead of listing safe-zone entries', () => {
+    /*
+     * v3.0.0 移除了 `list` 子命令（没有安全区可列）。新的等价物是 `journal`：
+     * 全新的 home 里审计日志为空。
+     */
+    expect(run(['journal'], scratchDir('dsd-cli-'))).toMatch(/empty/i)
   })
 
   it('reports a state directory under the given DSH_HOME', () => {

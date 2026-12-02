@@ -1,4 +1,4 @@
-import { n as QuotaAssessment, t as PermanentDeleteRisk } from "./chunks/recycle.js";
+import { n as PermanentDeleteRisk, t as QuotaAssessment } from "./chunks/quota.js";
 import z from "@deepseek-ai/schemastery";
 //#region src/config.d.ts
 export declare const Config: z<Schemastery.ObjectS<NoInfer<{

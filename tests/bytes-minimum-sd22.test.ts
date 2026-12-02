@@ -184,18 +184,13 @@ describe('SD-22: the size threshold accepts 0 or at least 1 MB', () => {
   })
 
   it.each([
-    { field: 'retentionDays', value: '0', message: '填一个不小于下限的数字', absent: ['填一个不大于上限的数字', '填 0 或至少 1 MB'], bytes: false },
-    { field: 'retentionDays', value: '366', message: '填一个不大于上限的数字', absent: ['填一个不小于下限的数字', '填 0 或至少 1 MB'], bytes: false },
     { field: 'confirmBytes', value: '0.5', message: '填 0 或至少 1 MB', absent: ['填一个不小于下限的数字', '填一个不大于上限的数字'], bytes: true },
-  ])('shows a distinct error for $field=$value without mutating', async ({ field, value, message, absent, bytes }) => {
+  ])('shows a distinct error for $field=$value without mutating', async ({ value, message, absent, bytes }) => {
     const { act, calls, input, unit, container } = await mount({
-      retentionDays: 1,
       confirmFileCount: 5000,
       confirmBytes: 2 * GB,
     })
-    const target = field === 'retentionDays'
-      ? document.querySelector<HTMLInputElement>('#dsd-retentionDays')!
-      : input
+    const target = input
     if (bytes) await changeValue(act, unit, 'MB')
     const { unstable_batchedUpdates } = await import('react-dom')
     const targetSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), 'value')?.set
@@ -260,14 +255,18 @@ describe('SD-22: the size threshold accepts 0 or at least 1 MB', () => {
     /*
      * 结构性：UI 的校验里必须出现"非 0 且小于 1 MB 拒绝"这条，
      * 与 settings-guide 的契约对齐。
+     *
+     * v3.0.0 把字段换算与校验移到了 `client/protocol.ts` 的 `coerceFieldValue`。
      */
     const { readFileSync } = await import('node:fs')
-    const src = readFileSync('src/client/index.tsx', 'utf8')
+    const src = readFileSync('src/client/protocol.ts', 'utf8')
 
-    expect(src, '应有 bytes 的额外下限').toMatch(/spec\.kind === 'bytes' && value !== 0 && value < MB/)
+    expect(src, '应有 bytes 的额外下限').toMatch(/bytes > 0 && bytes < MB/)
+    expect(src, '应使用专门的字节下限文案').toMatch(/belowBytesMinimum/)
 
     // 斜杠侧的契约文案应一致。
     const guide = readFileSync('src/settings-guide.ts', 'utf8')
     expect(guide, '斜杠侧应写明 0 或至少 1 MB').toMatch(/0 或至少 1\s*MB/i)
   })
 })
+

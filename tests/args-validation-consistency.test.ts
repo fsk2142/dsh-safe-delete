@@ -38,10 +38,8 @@ function safeDelete() {
       safeZoneDir: join(root, 'state'),
       tmpdir: join(root, 'notemp'),
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    crossVolumeCopy: false,
     requestApproval: async () => 'allowed-once',
   }
   const tool = createTools(deps as never).find((t) => t.name === 'safe_delete')

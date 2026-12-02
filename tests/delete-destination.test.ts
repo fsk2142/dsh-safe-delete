@@ -25,10 +25,8 @@ function ctx(overrides: Record<string, unknown> = {}) {
       safeZoneDir: join(root, 'state'),
       tmpdir: join(root, 'not-the-temp'),
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    crossVolumeCopy: false,
     destination: 'recycle-bin',
     now: () => Date.now(),
     requestApproval: async () => 'allowed-once',
@@ -58,7 +56,11 @@ describe('deletePath with the recycle-bin destination', () => {
     expect(calls).toEqual([[file]])
   })
 
-  it('falls back to the safe zone when recycling fails', async () => {
+  it('keeps the file untouched when recycling fails, never falling back', async () => {
+    /*
+     * v3.0.0 取消了安全区。回收失败时必须原地保留 ——
+     * 绝不能降级成"复制到别处"或"永久删除"，那是用户没授权过的后果。
+     */
     const file = join(root, 'b.txt')
     writeFileSync(file, 'x')
 
@@ -69,9 +71,8 @@ describe('deletePath with the recycle-bin destination', () => {
       }),
     )
 
-    expect(result.ok).toBe(true)
-    expect(result.ok && result.kind).toBe('moved')
-    expect(existsSync(file)).toBe(false)
+    expect(result.ok).toBe(false)
+    expect(existsSync(file), '回收失败后文件必须还在').toBe(true)
   })
 
   it('abandons the delete when the user declines the permanent-delete warning', async () => {
@@ -121,7 +122,11 @@ describe('deletePath with the recycle-bin destination', () => {
     expect(result.ok && result.kind).toBe('recycled')
   })
 
-  it('still uses the safe zone by default', async () => {
+  it('always recycles by default, with no safe-zone mode left to fall back to', async () => {
+    /*
+     * v3.0.0 移除了 deleteDestination：不配置也走系统回收站。
+     * 这条防的是"有人把安全区分支加回来"。
+     */
     const file = join(root, 'e.txt')
     writeFileSync(file, 'x')
     let recycled = false
@@ -129,15 +134,14 @@ describe('deletePath with the recycle-bin destination', () => {
     const result = await deletePath(
       { path: file },
       ctx({
-        destination: 'safe-zone',
         recycler: () => {
           recycled = true
-          return { ok: true, recycled: 1 }
+          return { ok: true, recycled: 1, succeededPaths: [file] }
         },
       }),
     )
 
-    expect(recycled).toBe(false)
-    expect(result.ok && result.kind).toBe('moved')
+    expect(recycled, '默认必须走回收站').toBe(true)
+    expect(result.ok && result.kind).toBe('recycled')
   })
 })

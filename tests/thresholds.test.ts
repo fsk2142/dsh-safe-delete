@@ -1,26 +1,31 @@
 import { describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import type { ClassifyEnv } from '../src/classify'
 import { createTools, type ToolDeps } from '../src/tools'
 import { scratchDir } from './support/tmpdir'
 
-function deps(over: Partial<ToolDeps> = {}): ToolDeps & { approvals: number } {
+function deps(over: Partial<ToolDeps> = {}): ToolDeps & { env: ClassifyEnv; approvals: number } {
   const root = scratchDir('dsd-thresh-')
   const work = join(root, 'work')
   mkdirSync(work, { recursive: true })
   const approvals = { count: 0 }
-  const d: ToolDeps & { approvals: number } = {
+  const d: ToolDeps & { env: ClassifyEnv; approvals: number } = {
     stateDir: join(root, 'state'),
     env: { home: join(work, 'home'), workdir: work, tmpdir: join(work, 'tmp') },
     requestApproval: async () => {
       approvals.count += 1
       return 'allowed-once'
     },
-    retentionDays: 7,
+    recycler: (target) => {
+      rmSync(target, { recursive: true, force: true })
+      return { ok: true }
+    },
+    permanentDeleteRisk: () => ({ status: 'safe', risky: false }),
     ...over,
     approvals: 0,
-  }
+  } as ToolDeps & { env: ClassifyEnv; approvals: number }
   // 让测试能读到调用次数
   Object.defineProperty(d, 'approvals', { get: () => approvals.count })
   return d

@@ -258,47 +258,32 @@ describe('SD-15: edits made during a save are not discarded', () => {
 
   it('preserves the draft marker across the merge (structural)', async () => {
     /*
-     * 结构性：回填必须是"合并"而不是"替换" —— 代码里应保留 `.draft` 键。
+     * 结构性：回填必须是"合并"而不是"替换"。
+     *
+     * v3.0.0 把它抽成了 `mergeAfterSave(base)`：接收已提交快照，返回是否还有
+     * 新编辑（`hasNewer`）。断言这个函数存在，且确实按 `.draft` / `.unit`
+     * 键保留本地编辑。
      */
     const { readFileSync } = await import('node:fs')
     const src = readFileSync('src/client/index.tsx', 'utf8').replace(/\r\n?/g, '\n')
 
-    const at = src.indexOf('if (confirmed) {')
-    expect(at).toBeGreaterThan(0)
-    const end = src.indexOf('setMessage(', at)
-    expect(end, '应能找到确认块的提示分支').toBeGreaterThan(at)
-    const body = src.slice(at, end)
+    const at = src.indexOf('const mergeAfterSave =')
+    expect(at, '应能找到 mergeAfterSave').toBeGreaterThan(0)
+    const body = src.slice(at, src.indexOf('setSaving(true)', at))
 
-    expect(body, '回填应基于 prev 合并').toMatch(/setValues\(\(prev\)/)
-    expect(body, '应保留草稿').toMatch(/endsWith\('\.draft'\)/)
-    // 不该再有无条件整体替换。
-    expect(body, '不该整体替换').not.toMatch(
-      /setValues\(\s*Object\.fromEntries\(Object\.entries\(view\.value\)/,
-    )
+    expect(body, '应读取实时编辑而不是整包覆写').toMatch(/valuesRef\.current/)
+    expect(body, '应保留 .draft 键').toMatch(/endsWith\('\.draft'\)|`\$\{spec\.key\}\.draft`/)
+    expect(body, '应保留 .unit 键').toMatch(/endsWith\('\.unit'\)|`\$\{spec\.key\}\.unit`/)
+    expect(body, '应比对提交时的单位快照').toMatch(/submittedExplicitUnits|submittedUnits/)
+    expect(body, '不该无条件整体替换').not.toMatch(/setValues\(\{\s*\.\.\.base\s*\}\)\s*$/)
   })
 
-  it('keeps the unit alongside a preserved draft', async () => {
-    /*
-     * 单位的边界：数字是草稿、单位也是用户刚选的 —— 两者要一起保留，
-     * 否则会出现"数字是新的、单位是旧的"。
-     *
-     * 注意这段现在只做**结构性补充**：真正的行为验证在
-     * `tests/save-drafts-rv05.test.ts`（"keeps a unit change made while the
-     * save was in flight"）。定版复核第 3 项把单位的判据改成了"与提交快照
-     * 比较"，不再依赖"同字段有草稿"，所以这里按新判据断言。
-     */
+  it('reports whether newer edits survived the merge', async () => {
+    // `mergeAfterSave` 的返回值驱动 `savedWithNewer` 提示，必须有这个信号。
     const { readFileSync } = await import('node:fs')
     const src = readFileSync('src/client/index.tsx', 'utf8').replace(/\r\n?/g, '\n')
-
-    const at = src.indexOf('if (confirmed) {')
-    expect(at, '应能找到回填分支').toBeGreaterThan(0)
-    const end = src.indexOf('setMessage(', at)
-    expect(end, '应能找到确认块的提示分支').toBeGreaterThan(at)
-    const body = src.slice(at, end)
-
-    // 单位分支必须存在，且用提交快照判断。
-    expect(body, '应处理 .unit 键').toMatch(/endsWith\('\.unit'\)/)
-    expect(body, '单位应比对提交快照').toMatch(/submittedUnits/)
+    expect(src, '应有 hasNewer 标志').toMatch(/let hasNewer = false/)
+    expect(src, '应把 hasNewer 用于提示').toMatch(/t\('savedWithNewer'\)/)
     void MB
     void GB
   })

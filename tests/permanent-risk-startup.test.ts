@@ -23,8 +23,6 @@ describe('apply does not probe recycle policy for safe-zone deployments', () => 
     apply(safeZone as never, {
       homeDir: 'C:/integration-home',
       stateDir: process.platform === 'win32' ? 'C:/integration-home/state' : '/tmp/dsd-integration-state',
-      autoPrune: false,
-      deleteDestination: 'safe-zone',
     })
     expect(detect).not.toHaveBeenCalled()
 
@@ -32,8 +30,6 @@ describe('apply does not probe recycle policy for safe-zone deployments', () => 
     apply(recycleBin as never, {
       homeDir: 'C:/integration-home',
       stateDir: process.platform === 'win32' ? 'C:/integration-home/state' : '/tmp/dsd-integration-state',
-      autoPrune: false,
-      deleteDestination: 'recycle-bin',
     })
     expect(detect).not.toHaveBeenCalled()
 

@@ -68,7 +68,6 @@ describe('D08：结果不明时 ok 必须是 false', () => {
     const tool = createTools({
       stateDir,
       env: env(root),
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',
@@ -79,7 +78,7 @@ describe('D08：结果不明时 ok 必须是 false', () => {
     const result = (await tool!.execute({ paths: targets } as never)) as { ok: boolean; text: string }
 
     expect(result.ok, '两项状态不明，不能报告成功').toBe(false)
-    expect(result.text, '仍要告诉模型发生了什么').toMatch(/UNKNOWN/i)
+    expect(result.text, '仍要告诉模型发生了什么').toMatch(/unverified status/i)
   })
 
   it('reports partial success as a failure, not a success', async () => {
@@ -88,7 +87,6 @@ describe('D08：结果不明时 ok 必须是 false', () => {
     const tool = createTools({
       stateDir,
       env: env(root),
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',
@@ -112,7 +110,6 @@ describe('D08：结果不明时 ok 必须是 false', () => {
     const tool = createTools({
       stateDir,
       env: env(root),
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',
@@ -129,3 +126,4 @@ describe('D08：结果不明时 ok 必须是 false', () => {
     expect(result.ok, '逐项都有结论时才是真的成功').toBe(true)
   })
 })
+

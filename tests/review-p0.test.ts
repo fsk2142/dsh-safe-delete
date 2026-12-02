@@ -77,7 +77,7 @@ describe('P0-2: the size threshold must be wired into pre-execute', () => {
     for (let i = 0; i < 40; i += 1) writeFileSync(join(big, `f${i}.txt`), 'x')
 
     const ctx = makeFakeCtx({ home, approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 })
+    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 } as never)
 
     const decision = await ctx.preExecute({ name: 'safe_delete', arguments: { path: big } })
     expect(decision.kind).toBe('ask')
@@ -90,7 +90,7 @@ describe('P0-2: the size threshold must be wired into pre-execute', () => {
     writeFileSync(join(small, 'a.txt'), 'x')
 
     const ctx = makeFakeCtx({ home, approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 })
+    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 } as never)
 
     const decision = await ctx.preExecute({ name: 'safe_delete', arguments: { path: small } })
     expect(decision.kind).toBe('allow')
@@ -103,7 +103,7 @@ describe('P0-2: the size threshold must be wired into pre-execute', () => {
     for (let i = 0; i < 40; i += 1) writeFileSync(join(big, `f${i}.txt`), 'x')
 
     const ctx = makeFakeCtx({ home, approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 })
+    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 } as never)
 
     const decision = await ctx.preExecute({
       name: 'safe_delete',
@@ -119,7 +119,7 @@ describe('P0-2: the size threshold must be wired into pre-execute', () => {
     for (let i = 0; i < 40; i += 1) writeFileSync(join(big, `f${i}.txt`), 'x')
 
     const ctx = makeFakeCtx({ home, approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 })
+    apply(ctx as never, { stateDir: state, confirmFileCount: 10, confirmBytes: 0 } as never)
 
     const decision = await ctx.preExecute({ name: 'safe_delete', arguments: { path: big } })
     const reason = String((decision as { reason?: string }).reason)
@@ -133,9 +133,10 @@ describe('P0-2: the size threshold must be wired into pre-execute', () => {
     for (let i = 0; i < 40; i += 1) writeFileSync(join(big, `f${i}.txt`), 'x')
 
     const ctx = makeFakeCtx({ home, approvalPolicy: 'ask' })
-    apply(ctx as never, { stateDir: state, confirmFileCount: 0, confirmBytes: 0 })
+    apply(ctx as never, { stateDir: state, confirmFileCount: 0, confirmBytes: 0 } as never)
 
     const decision = await ctx.preExecute({ name: 'safe_delete', arguments: { path: big } })
     expect(decision.kind).toBe('allow')
   })
 })
+

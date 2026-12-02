@@ -100,7 +100,7 @@ describe('SafeZoneSettings shared ConfigForm', () => {
     const { createRoot } = await import('react-dom/client')
     const { act } = await import('react')
     const { SafeZoneSettings } = await import('../src/client/index')
-    const source = fakeForm({ retentionDays: 2, confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 })
+    const source = fakeForm({ confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 })
     let describeCalls = 0
     const remote = { describe: async () => { describeCalls += 1; throw new Error('must use ConfigForm') } }
 
@@ -111,28 +111,28 @@ describe('SafeZoneSettings shared ConfigForm', () => {
           dependencies: { form: source.form as never, remote: remote as never },
         }))
       })
-      const retention = document.querySelector<HTMLInputElement>('#dsd-retentionDays')!
+      // v3 只剩两个字段：用 confirmFileCount 验证草稿保留，confirmBytes 验证跟随快照。
       const count = document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')!
-      expect(retention.value).toBe('2')
+      const bytes = document.querySelector<HTMLInputElement>('#dsd-confirmBytes')!
       expect(count.value).toBe('5000')
       expect(source.listenerCount()).toBe(1)
 
-      await changeValue(act, retention, '9')
+      await changeValue(act, count, '9')
       await act(async () => {
-        source.publish({ retentionDays: 4, confirmFileCount: 7000, confirmBytes: 2 * 1024 ** 3 })
+        source.publish({ confirmFileCount: 7000, confirmBytes: 3 * 1024 ** 3 })
       })
 
-      expect(retention.value, 'external refresh must not erase the draft').toBe('9')
-      expect(count.value, 'untouched fields must follow the shared snapshot').toBe('7000')
+      expect(count.value, 'external refresh must not erase the draft').toBe('9')
+      expect(bytes.value, 'untouched fields must follow the shared snapshot').toBe('3')
       expect(describeCalls, 'the shared ConfigForm owns reads').toBe(0)
 
       const save = [...document.querySelectorAll('button')].find((button) => button.textContent === '保存')!
       await act(async () => { save.click() })
       expect(source.calls).toHaveLength(1)
       const ops = source.calls[0]!.ops
-      expect(ops.find((op) => op.path[0] === 'retentionDays')?.value).toBe(9)
-      expect(ops.find((op) => op.path[0] === 'confirmFileCount')?.value).toBe(7000)
-      expect(retention.value, 'a confirmed save clears its submitted draft').toBe('9')
+      expect(ops.find((op) => op.path[0] === 'confirmFileCount')?.value).toBe(9)
+      expect(ops.find((op) => op.path[0] === 'confirmBytes')?.value).toBe(3 * 1024 ** 3)
+      expect(count.value, 'a confirmed save clears its submitted draft').toBe('9')
     } finally {
       await act(async () => { root.unmount() })
 
@@ -148,7 +148,7 @@ describe('SafeZoneSettings shared ConfigForm', () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
     let snapshot: FormSnapshot = {
-      status: 'ready', value: { retentionDays: 2, confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 },
+      status: 'ready', value: { confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 },
       revision: 1, writable: true,
     }
     const listeners = new Set<() => void>()
@@ -172,14 +172,14 @@ describe('SafeZoneSettings shared ConfigForm', () => {
       await act(async () => {
         root.render(React.createElement(SafeZoneSettings as never, { dependencies: { form: form as never } }))
       })
-      const retention = document.querySelector<HTMLInputElement>('#dsd-retentionDays')!
-      await changeValue(act, retention, '3')
+      const count = document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')!
+      await changeValue(act, count, '3')
       const save = [...document.querySelectorAll('button')].find((button) => button.textContent === '保存')!
       await act(async () => { save.click() })
-      await changeValue(act, retention, '8')
+      await changeValue(act, count, '8')
       await act(async () => { release() })
 
-      expect(retention.value, 'the newer draft survives the write answer').toBe('8')
+      expect(count.value, 'the newer draft survives the write answer').toBe('8')
       expect(document.body.textContent).toContain('保存期间还有新的修改尚未提交')
     } finally {
       release()
@@ -188,3 +188,4 @@ describe('SafeZoneSettings shared ConfigForm', () => {
     }
   })
 })
+

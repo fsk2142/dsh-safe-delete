@@ -1,7 +1,7 @@
 import { apply } from '../src/index'
 import { makeFakeCtx } from './support/fake-ctx'
 import { describe, expect, it } from 'vitest'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createTools, type ToolDeps } from '../src/tools'
@@ -48,9 +48,17 @@ describe('SD-05: aggregate thresholds are enforced', () => {
         approvals += 1
         return opts.approve === false ? 'rejected' : 'allowed-once'
       },
-      retentionDays: 1,
       confirmFileCount: opts.confirmFileCount ?? 0,
       confirmBytes: opts.confirmBytes ?? 0,
+      recycler: (target) => {
+        rmSync(target, { recursive: true, force: true })
+        return { ok: true }
+      },
+      recyclerMany: (paths) => {
+        for (const t of paths) rmSync(t, { recursive: true, force: true })
+        return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
+      },
+      permanentDeleteRisk: () => ({ status: 'safe', risky: false }),
     }
     return { tools: createTools(deps), approvals: () => approvals }
   }

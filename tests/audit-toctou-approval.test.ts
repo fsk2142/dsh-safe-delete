@@ -7,10 +7,8 @@ import { createTools } from '../src/tools'
 import { scratchDir } from './support/tmpdir'
 
 const APPROVAL_CONFIG = {
-  retentionDays: 1,
   confirmFileCount: 0,
   confirmBytes: 0,
-  crossVolumeCopy: false,
 }
 
 function snapshotFor(target: string) {
@@ -46,7 +44,6 @@ function toolFor(options: {
       safeZoneDir: options.stateDir,
       tmpdir: options.workdir,
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
     destination: 'recycle-bin',
@@ -157,7 +154,6 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
     const tool = createTools({
       stateDir: state,
       env: { home: root, workdir: work, dshHome: root, safeZoneDir: state, tmpdir: root },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',
@@ -199,7 +195,6 @@ describe('recycle-bin approval is bound to the executed call', { timeout: 30_000
     const tool = createTools({
       stateDir: state,
       env: { home: root, workdir: work, dshHome: root, safeZoneDir: state, tmpdir: root },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',

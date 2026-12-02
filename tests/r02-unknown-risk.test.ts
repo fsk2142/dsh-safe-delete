@@ -122,23 +122,24 @@ describe('R02: 三态真的接进了三个决策点', () => {
   it('decideHookRisk asks for an unknown policy status', async () => {
     const { decideHookRisk } = await import('../src/index')
     const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: { status: 'unknown', risky: false, reason: 'registry unreadable' },
       targets: ['C:/work/a.txt'],
-      sizes: [10],
+      permRisk: { status: 'unknown', risky: false, reason: 'registry unreadable' },
+      quotas: [{ target: 'C:/work/a.txt', quota: { status: 'within' as const } }],
+      gateReasons: [],
     })
-    expect(verdict.kind, 'unknown 必须问人，不能当 safe').toBe('ask')
+    expect(verdict.needsApproval, 'unknown 必须问人，不能当 safe').toBe(true)
+    expect(verdict.hasRecycleRisk).toBe(true)
   })
 
   it('decideHookRisk stays quiet for a confirmed safe policy', async () => {
     const { decideHookRisk } = await import('../src/index')
     const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: { status: 'safe', risky: false },
       targets: ['C:/work/a.txt'],
-      sizes: [10],
+      permRisk: { status: 'safe', risky: false },
+      quotas: [{ target: 'C:/work/a.txt', quota: { status: 'within' as const } }],
+      gateReasons: [],
     })
-    expect(verdict.kind).toBe('next')
+    expect(verdict.needsApproval).toBe(false)
   })
 
   it('deletePath asks before recycling when the policy status is unknown', async () => {
@@ -163,7 +164,6 @@ describe('R02: 三态真的接进了三个决策点', () => {
             safeZoneDir: join(root, 'state'),
             tmpdir: join(root, 'not-the-temp'),
           },
-          retentionDays: 1,
           confirmFileCount: 0,
           confirmBytes: 0,
           destination: 'recycle-bin',

@@ -128,7 +128,13 @@ describe('CLI audit fixes: approval guidance', () => {
 
 describe('CLI audit fixes: delete context dependencies', () => {
   it('loads the stable production recycle entry and builds a context without test doubles', async () => {
-    const recycle = await import('../lib/recycle.js')
+    /*
+     * `lib/` 是构建产物，只有 `package.json#exports` 对外暴露的入口会生成 `.d.ts`
+     * （见 `tsdown.config.ts` 的 dts 段），所以这里不能用静态 import 推断类型。
+     */
+    const recycle = (await import('../lib/recycle.js' as string)) as {
+      detectPermanentDeleteRisk?: unknown
+    }
     expect(typeof recycle.detectPermanentDeleteRisk).toBe('function')
 
     const script = `
@@ -137,11 +143,8 @@ describe('CLI audit fixes: delete context dependencies', () => {
       const ctx = await bin.createCliDeleteContext({
         stateDir: 'C:/test-state',
         config: {
-          retentionDays: 1,
           confirmFileCount: 0,
           confirmBytes: 0,
-          crossVolumeCopy: false,
-          deleteDestination: 'safe-zone',
           source: 'test',
           note: '',
         },
@@ -170,11 +173,8 @@ describe('CLI audit fixes: delete context dependencies', () => {
       const ctx = await bin.createCliDeleteContext({
         stateDir: 'C:/test-state',
         config: {
-          retentionDays: 1,
           confirmFileCount: 0,
           confirmBytes: 0,
-          crossVolumeCopy: false,
-          deleteDestination: 'safe-zone',
           source: 'test',
           note: '',
         },

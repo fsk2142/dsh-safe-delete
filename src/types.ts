@@ -45,17 +45,17 @@ export interface DeleteTargetSnapshot {
 }
 
 export interface DeleteExecutionSnapshot {
-  destination?: 'recycle-bin' | 'safe-zone'
-  retentionDays?: number
-  crossVolumeCopy?: boolean
   confirmFileCount: number
   confirmBytes: number
   targets: DeleteTargetSnapshot[]
   pattern?: boolean
+  rootPath?: string
+  rootExisted?: boolean
   root?: DeleteTargetSnapshot
   match?: string
   olderThan?: string
   exclude?: readonly string[]
+  consumed?: boolean
   gateApproved: boolean
   recycleRiskApproved: boolean
 }

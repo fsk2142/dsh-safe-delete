@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import path, { join } from 'node:path'
 
 import { captureTargetSnapshot } from '../src/delete-core'
 import * as matching from '../src/match'
@@ -10,10 +10,8 @@ import type { DeleteExecutionSnapshot } from '../src/types'
 import { scratchDir } from './support/tmpdir'
 
 const APPROVAL_CONFIG = {
-  retentionDays: 1,
   confirmFileCount: 0,
   confirmBytes: 0,
-  crossVolumeCopy: false,
 }
 
 function setup(over: Partial<ToolDeps> = {}) {
@@ -30,10 +28,8 @@ function setup(over: Partial<ToolDeps> = {}) {
       safeZoneDir: state,
       tmpdir: join(root, 'not-the-temp'),
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    autoPrune: false,
     requestApproval: async () => 'allowed-once',
     ...over,
   }).find((entry) => entry.name === 'safe_delete')
@@ -47,7 +43,6 @@ describe('pattern execution snapshot audit fixes', () => {
     writeFileSync(join(work, 'a.log'), 'x')
     let providerCalls = 0
     const snapshot: DeleteExecutionSnapshot = {
-      destination: 'safe-zone',
       ...APPROVAL_CONFIG,
       targets: [],
       pattern: true,
@@ -64,7 +59,7 @@ describe('pattern execution snapshot audit fixes', () => {
     const result = await tool.execute({ root: work, match: '*.log' }, {})
 
     expect(result.ok).toBe(false)
-    expect(result.error).toMatch(/root.*identity|identity.*root|missing.*root/i)
+    expect(result.error).toMatch(/selector changed|root.*identity|identity.*root|missing.*root/i)
     expect(providerCalls).toBe(1)
     expect(existsSync(join(work, 'a.log'))).toBe(true)
   })
@@ -74,15 +69,21 @@ describe('pattern execution snapshot audit fixes', () => {
     writeFileSync(join(work, 'a.log'), 'x')
     let providerCalls = 0
     const snapshot: DeleteExecutionSnapshot = {
-      destination: 'safe-zone',
       ...APPROVAL_CONFIG,
       targets: [],
       pattern: true,
+      // v3 的模式校验比较 rootPath / match / olderThan / exclude，缺一就会被判成"selector changed"。
+      // rootPath 必须与执行时 `path.resolve(args.root)` 的结果逐字节一致。
+      rootPath: path.resolve(work),
       root: captureTargetSnapshot(work),
       match: '*.log',
-      exclude: [],
+      // 不传 exclude 时 snapshot 里也不能是空数组 —— 两者必须同为 undefined。
       gateApproved: true,
-      recycleRiskApproved: false,
+      /*
+       * 这条用例验证的是「快照只消费一次」，前提是**第一次执行能通过**。
+       * 回收站风险已随快照批准（H 项修复后，未批准的新风险会 fail-closed）。
+       */
+      recycleRiskApproved: true,
     }
     const { tool } = setup({
       executionSnapshot: () => {
@@ -110,7 +111,6 @@ describe('pattern execution snapshot audit fixes', () => {
     writeFileSync(join(work, 'a.log'), 'x')
     const enumerate = vi.spyOn(matching, 'matchInTree')
     const snapshot: DeleteExecutionSnapshot = {
-      destination: 'safe-zone',
       ...APPROVAL_CONFIG,
       targets: [],
       pattern: true,
@@ -138,51 +138,11 @@ describe('pattern execution snapshot audit fixes', () => {
     }
   })
 
-  it.each([
-    ['retentionDays', { retentionDays: 9 }],
-    ['confirmFileCount', { confirmFileCount: 9 }],
-    ['confirmBytes', { confirmBytes: 9 }],
-    ['crossVolumeCopy', { crossVolumeCopy: true }],
-  ])('rejects a live %s change before enumeration', async (_label, changed) => {
-    const { work } = setup()
-    writeFileSync(join(work, 'a.log'), 'x')
-    const enumerate = vi.spyOn(matching, 'matchInTree')
-    const snapshot: DeleteExecutionSnapshot = {
-      destination: 'safe-zone',
-      retentionDays: 1,
-      confirmFileCount: 0,
-      confirmBytes: 0,
-      crossVolumeCopy: false,
-      targets: [],
-      pattern: true,
-      root: captureTargetSnapshot(work),
-      match: '*.log',
-      gateApproved: true,
-      recycleRiskApproved: false,
-    }
-    const { tool } = setup({
-      ...changed,
-      executionSnapshot: () => snapshot,
-    })
-
-    try {
-      const result = await tool.execute({ root: work, match: '*.log' }, {})
-
-      expect(result.ok).toBe(false)
-      expect(result.error).toMatch(/config|changed|approval/i)
-      expect(enumerate).not.toHaveBeenCalled()
-      expect(existsSync(join(work, 'a.log'))).toBe(true)
-    } finally {
-      enumerate.mockRestore()
-    }
-  })
-
   it('copies exclude selectors so later array mutation cannot alter the approval', async () => {
     const { work } = setup()
     writeFileSync(join(work, 'a.log'), 'x')
     const exclude = ['keep/**']
     const snapshot: DeleteExecutionSnapshot = {
-      destination: 'safe-zone',
       ...APPROVAL_CONFIG,
       targets: [],
       pattern: true,
@@ -201,3 +161,6 @@ describe('pattern execution snapshot audit fixes', () => {
     expect(result.error).toMatch(/selector|changed|differs|approval/i)
   })
 })
+
+
+

@@ -60,15 +60,13 @@ describe('dead-code scanner TSX contract', () => {
       '',
     ].join('\n'))
     write('src/panels/index.tsx', 'export function Panel() { return <section>panel</section> }\n')
-    write('src/cleanup-worker.ts', "console.log('standalone worker')\n")
 
     const result = scan()
     const output = `${result.stdout}\n${result.stderr}`
 
     expect(result.status, output).toBe(0)
-    expect(result.stdout).toContain('扫描 3 个源文件')
+    expect(result.stdout).toContain('扫描 2 个源文件')
     expect(output).not.toContain('src/panels/index.tsx')
     expect(output).not.toContain('src/index.tsx')
-    expect(output).not.toContain('src/cleanup-worker.ts')
   })
 })

@@ -57,10 +57,8 @@ function deps(overrides: Record<string, unknown> = {}) {
       safeZoneDir: stateDir(),
       tmpdir: join(root, 'not-the-temp'),
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    crossVolumeCopy: false,
     destination: 'recycle-bin',
     requestApproval: async () => 'allowed-once',
     ...overrides,
@@ -97,19 +95,19 @@ describe('A06: per-path identity comes from structured fields, not from error te
 
     const result = (await tool.execute({ path: target } as never)) as { ok: boolean; text: string }
 
-    expect(result.text, '回落后应说明去了安全区').toMatch(/safe zone/i)
+    /*
+     * v3.0.0 取消了安全区回落：失败就原地保留，并如实说明未移动。
+     */
+    expect(result.text).toMatch(/kept untouched|Failed to recycle/i)
+    expect(result.text).not.toMatch(/safe zone/i)
     const deletes = journal().filter((r) => r.event === 'delete')
     const claimedRecycled = deletes.some(
       (r) => r.target === target && String(r.detail ?? '').includes('destination=recycle-bin cls='),
     )
     expect(claimedRecycled, '没进回收站的路径不能被记成已回收').toBe(false)
-    expect(
-      deletes.some((r) => String(r.detail ?? '').includes('fell back to safe zone')),
-      '必须留下一条回落记录',
-    ).toBe(true)
   })
 
-  it('only falls back to the safe zone for the paths that really failed', async () => {
+  it('reports only the paths that really failed, never claiming a fallback', async () => {
     const a = join(root, 'a.txt')
     const b = join(root, 'b.txt')
     writeFileSync(a, 'x')
@@ -125,11 +123,12 @@ describe('A06: per-path identity comes from structured fields, not from error te
     })
 
     const result = (await tool.execute({ paths: [a, b] } as never)) as { ok: boolean; text: string }
-    expect(result.ok).toBe(true)
-    expect(result.text).toMatch(/recycle bin/i)
+    expect(result.ok).toBe(false)
+    expect(result.text).toMatch(/recycle/i)
     // 失败的那条要出现在输出里，成功的也要能对上。
     expect(result.text).toContain(b)
     expect(result.text).not.toMatch(/not found/i)
+    expect(result.text).not.toMatch(/safe zone/i)
   })
 })
 
@@ -182,3 +181,4 @@ describe('A05: the shell report distinguishes moved / failed / unknown', () => {
     expect(parsed.inconsistent).toBe(true)
   })
 })
+

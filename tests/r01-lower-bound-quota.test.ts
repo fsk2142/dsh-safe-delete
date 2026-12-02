@@ -144,10 +144,8 @@ describe('R01: 批量删除对目录目标按 unknown 处理', () => {
         safeZoneDir: join(root, 'state'),
         tmpdir: join(root, 'not-the-temp'),
       },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
-      crossVolumeCopy: false,
       destination: 'recycle-bin',
       // 枚举失败：这一条必须仍然走审批。
       makeMeasureBounded: () => () => ({ kind: 'incomplete', reason: 'access denied' }),
@@ -188,10 +186,8 @@ describe('R01: 批量删除对目录目标按 unknown 处理', () => {
         safeZoneDir: join(root, 'state'),
         tmpdir: join(root, 'not-the-temp'),
       },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
-      crossVolumeCopy: false,
       destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       requestApproval: async (text: string) => {

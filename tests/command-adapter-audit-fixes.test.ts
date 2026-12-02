@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { runCommand, type CommandDeps } from '../src/commands'
@@ -10,9 +10,6 @@ import { scratchDir } from './support/tmpdir'
 function commandDeps(over: Partial<CommandDeps> = {}): CommandDeps {
   return {
     delete: async () => ({ ok: true, text: 'moved' }),
-    listSafeZone: async () => [],
-    restore: async (id) => ({ ok: true, restoredTo: id }),
-    clean: async () => ({ removed: [], freedBytes: 0 }),
     readConfig: async () => ({}),
     writeConfig: async () => ({ ok: true }),
     status: async () => 'status',
@@ -55,10 +52,14 @@ describe('slash command path quoting', () => {
         safeZoneDir: state,
         tmpdir: join(root, 'not-the-temp'),
       },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       requestApproval: async () => 'allowed-once',
+      recycler: (targets) => {
+        for (const t of targets) rmSync(t, { recursive: true, force: true })
+        return { ok: true, recycled: targets.length, succeededPaths: [...targets] }
+      },
+      permanentDeleteRisk: () => ({ status: 'safe', risky: false }),
       now: () => Date.now(),
     }
     const reply = await runCommand(`"${file}"`, commandDeps({

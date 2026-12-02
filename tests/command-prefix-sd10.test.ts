@@ -77,14 +77,14 @@ describe('SD-10: a read-only prefix does not exempt a later delete', () => {
      * 这条防的是"以后只补 find 漏了 rsync"。
      */
     const { readFileSync } = await import('node:fs')
-    const src = readFileSync('src/command.ts', 'utf8')
+    const src = readFileSync('src/command/rules.ts', 'utf8')
 
     expect(src, '应有参数级删除标记表').toMatch(/DELETE_ARGUMENT_MARKERS/)
     for (const marker of ['-delete', '--delete', '--remove-source-files']) {
       expect(src, `应覆盖 ${marker}`).toContain(`'${marker}'`)
     }
-    // 方法调用形态也必须覆盖。
-    expect(src, '应覆盖 .delete( 形态').toMatch(/\\\.\(delete\|/)
+    // 方法调用形态也必须覆盖（v3 用独立条目 /\.Delete\s*\(/ 而不是合并进一条长正则）。
+    expect(src, '应覆盖 .Delete( 形态').toMatch(/\.Delete\\s\*\\\(/)
   })
 
   it('does not treat console.log("delete") as a delete', () => {
@@ -96,3 +96,4 @@ describe('SD-10: a read-only prefix does not exempt a later delete', () => {
     expect(isDestructive(`node -e "console.log('delete')"`)).toBe(false)
   })
 })
+

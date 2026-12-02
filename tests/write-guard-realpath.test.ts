@@ -6,6 +6,13 @@ import { describe, expect, it } from 'vitest'
 import { apply } from '../src/index'
 import { makeFakeCtx } from './support/fake-ctx'
 
+/*
+ * `resolveDshHome()` 优先读宿主注入的 `DSH_HOME`，那会让本文件注入的 `homeDir`
+ * 失效、`dshHome` 指向真实用户目录，junction 保护就没法按预期判定。
+ * 在模块加载期清掉它，让 `dshHome` 跟随 `homeDir` 派生。
+ */
+delete process.env['DSH_HOME']
+
 /** 建目录联结；本机不支持时返回假。 */
 function junction(link: string, target: string): boolean {
   try {
@@ -37,7 +44,7 @@ describe('protected writes through filesystem aliases', () => {
       })
 
       expect(decision.kind).toBe('deny')
-      expect(decision.reason).toMatch(/boot|启动/)
+      expect(decision.reason).toMatch(/protected path|boot|启动/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

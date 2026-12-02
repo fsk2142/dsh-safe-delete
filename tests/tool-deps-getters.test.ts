@@ -20,8 +20,6 @@ function setup(over: Partial<ToolDeps> = {}) {
       safeZoneDir: state,
       tmpdir: join(root, 'not-the-temp'),
     },
-    retentionDays: 1,
-    autoPrune: false,
     requestApproval: async () => 'allowed-once',
     recyclerMany: (paths) => ({ ok: true, recycled: paths.length, succeededPaths: [...paths] }),
     permanentDeleteRisk: { status: 'safe', risky: false },
@@ -39,9 +37,7 @@ function setup(over: Partial<ToolDeps> = {}) {
 
 describe('ToolDeps volatile getters', () => {
   it('resolves destination and retention getters for description and execution after creation', async () => {
-    let retentionDays = 1
     const { safeDelete, work } = setup({
-      retentionDays: () => retentionDays,
       recyclerMany: (paths) => ({ ok: true, recycled: paths.length, succeededPaths: [...paths] }),
       permanentDeleteRisk: { status: 'safe', risky: false },
     })
@@ -52,7 +48,6 @@ describe('ToolDeps volatile getters', () => {
     const safeResult = await safeDelete.execute({ path: safeFile })
     expect(safeResult.ok, safeResult.error).toBe(true)
 
-    retentionDays = 9
     const recycledFile = join(work, 'recycled.txt')
     writeFileSync(recycledFile, 'x')
     const result = await safeDelete.execute({ path: recycledFile })
@@ -84,12 +79,10 @@ describe('ToolDeps volatile getters', () => {
     expect(approvals[0]).toMatch(/2 bytes exceeds the limit of 1/)
   })
 
-  it('resolves autoPrune and crossVolumeCopy getters at execution time', async () => {
-    const autoPrune = vi.fn(() => false)
-    const crossVolumeCopy = vi.fn(() => false)
+  it('resolves permanentDeleteRisk getter at execution time', async () => {
+    const permanentDeleteRisk = vi.fn(() => ({ status: 'safe' as const, risky: false }))
     const { safeDelete, work } = setup({
-      autoPrune,
-      crossVolumeCopy,
+      permanentDeleteRisk,
     })
     const file = join(work, 'volatile.txt')
     writeFileSync(file, 'x')
@@ -97,8 +90,7 @@ describe('ToolDeps volatile getters', () => {
     const result = await safeDelete.execute({ path: file })
 
     expect(result.ok, result.error).toBe(true)
-    expect(autoPrune).toHaveBeenCalled()
-    expect(crossVolumeCopy).toHaveBeenCalled()
+    expect(permanentDeleteRisk).toHaveBeenCalled()
   })
 
   it('resolves status getters each time the same tool instance is used', async () => {

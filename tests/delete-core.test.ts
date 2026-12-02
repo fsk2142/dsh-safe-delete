@@ -43,7 +43,6 @@ function makeCtx(over: Partial<DeleteContext> = {}): DeleteContext {
   return {
     stateDir: state,
     env,
-    retentionDays: 7,
     confirmFileCount: 0,
     confirmBytes: 0,
     requestApproval: async () => 'allowed-once',
@@ -81,6 +80,36 @@ describe('deletePath refuses what must never be deleted', () => {
     if (!result.ok) expect(result.error).toMatch(/not found/)
   })
 
+  it('never reports a missing path as recycled', async () => {
+    /*
+     * 这条专门钉住「存在性检查」：如果去掉 `lstatSync(...) === undefined` 那道
+     * 早退，`describeTarget` 会返回 `exists: false` 但继续往下走，
+     * 待替身回收器返回 ok 时就会得到 `{ ok: true, kind: 'recycled' }` ——
+     * 对着一个从未存在的文件谎报"已移入回收站"。
+     *
+     * 变异检查（`scripts/mutation-check-core.mjs`）靠这条判断该分支有没有被保护。
+     */
+    let recycledCalls = 0
+    const ctx = makeCtx({
+      permanentDeleteRisk: { status: 'safe', risky: false },
+      recycler: async (paths) => {
+        recycledCalls += 1
+        return { ok: true, recycled: paths.length, succeededPaths: [...paths] }
+      },
+    })
+    const missing = join(ctx.env.workdir, 'definitely-does-not-exist')
+
+    const result = await deletePath({ path: missing }, ctx)
+
+    // 失败分支没有 `kind` 字段；成功分支有。用类型收窄验证它确实落在失败分支。
+    expect(result.ok, '不存在的路径不能报成功').toBe(false)
+    if (!result.ok) {
+      expect(result.error).toMatch(/not found/)
+      expect(Object.prototype.hasOwnProperty.call(result, 'kind'), '不该带 kind:recycled').toBe(false)
+    }
+    expect(recycledCalls, '不存在的路径根本不该走到回收器').toBe(0)
+  })
+
   it('refuses an empty path', async () => {
     const result = await deletePath({ path: '   ' }, makeCtx())
     expect(result.ok).toBe(false)
@@ -107,7 +136,6 @@ describe('deletePath sends files to the system recycle bin', () => {
   it('recycles a file and reports it as recycled', async () => {
     let recycledTarget: string | undefined
     const ctx = makeCtx({
-      destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       recycler: async (paths) => {
         recycledTarget = paths[0]
@@ -128,7 +156,6 @@ describe('deletePath sends files to the system recycle bin', () => {
   it('asks for approval on a dangerous path and honours a rejection', async () => {
     let asked = 0
     const base = makeCtx({
-      destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       recycler: async (paths) => {
         for (const p of paths) unlinkSync(p)
@@ -158,7 +185,6 @@ describe('deletePath recycle-bin reconciliation', () => {
     let asked = 0
     let recycled = 0
     const ctx = makeCtx({
-      destination: 'recycle-bin',
       requestApproval: async () => {
         asked += 1
         return 'rejected'
@@ -181,7 +207,6 @@ describe('deletePath recycle-bin reconciliation', () => {
 
   it('trusts a per-path success even when the batch-level result is failure', async () => {
     const ctx = makeCtx({
-      destination: 'recycle-bin',
       permanentDeleteRisk: { status: 'safe', risky: false },
       recycler: async (paths) => {
         const target = paths[0] as string
@@ -259,11 +284,11 @@ describe('describeApprovalRequest', () => {
     writeFileSync(join(dir, 'a'), 'x')
     writeFileSync(join(dir, 'b'), 'x')
 
-    const text = describeApprovalRequest(dir, describeTarget(dir), decideGate(dir, describeTarget(dir), ctx), 7)
+    const text = describeApprovalRequest(dir, describeTarget(dir), decideGate(dir, describeTarget(dir), ctx))
     expect(text).toMatch(/^Delete "/)
     expect(text).toMatch(/Why this needs your OK/)
     expect(text).toMatch(/exceeds the limit/)
     // 说明之后能取回，用户才知道自己在签什么。
-    expect(text).toMatch(/restored for 7 days/)
+    expect(text).toMatch(/recycle bin/i)
   })
 })

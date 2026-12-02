@@ -118,13 +118,6 @@ function saveButton(container: HTMLElement): HTMLButtonElement {
   return button
 }
 
-function button(container: HTMLElement, label: string): HTMLButtonElement {
-  const found = [...container.querySelectorAll('button')]
-    .find((candidate) => (candidate.textContent ?? '').trim() === label)
-  if (found === undefined) throw new Error(`button is absent: ${label}`)
-  return found
-}
-
 describe('client audit regressions', () => {
   let environment: ReturnType<typeof setupDom> | undefined
 
@@ -138,18 +131,19 @@ describe('client audit regressions', () => {
   it('reports a newly edited field as pending when an earlier field is saved', async () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
-    const { form } = makeForm({ retentionDays: 1, confirmFileCount: 5000, confirmBytes: 2 * GB }, gate)
+    const { form } = makeForm({ confirmFileCount: 5000, confirmBytes: 2 * GB }, gate)
     const view = await mountWith({ form })
     try {
-      await changeValue(view.act, document.querySelector<HTMLInputElement>('#dsd-retentionDays')!, '3')
+      // v3 只剩两个字段，用 confirmFileCount 触发保存、confirmBytes 制造"保存期间的新编辑"。
+      await changeValue(view.act, document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')!, '100')
       await view.act(async () => {
         saveButton(view.container).click()
         await Promise.resolve()
       })
-      await changeValue(view.act, document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')!, '777')
+      await changeValue(view.act, document.querySelector<HTMLInputElement>('#dsd-confirmBytes')!, '7')
       await view.act(async () => { release() })
 
-      expect(document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')?.value).toBe('777')
+      expect(document.querySelector<HTMLInputElement>('#dsd-confirmBytes')?.value).toBe('7')
       expect(view.container.textContent).toContain('保存期间还有新的修改尚未提交')
     } finally {
       release()
@@ -184,35 +178,6 @@ describe('client audit regressions', () => {
     }
   })
 
-  it('does not let an old clean timeout close a re-armed confirmation', async () => {
-    vi.useFakeTimers()
-    const { form } = makeForm({ retentionDays: 1, confirmFileCount: 5000, confirmBytes: 2 * GB })
-    const view = await mountWith({ form })
-    try {
-      await view.act(async () => { button(view.container, '立即清理安全区').click() })
-      await view.act(async () => { button(view.container, '取消').click() })
-      await view.act(async () => { vi.advanceTimersByTime(4_000) })
-      await view.act(async () => { button(view.container, '立即清理安全区').click() })
-      await view.act(async () => { vi.advanceTimersByTime(4_000) })
-
-      expect(view.container.textContent).toContain('确定要清空安全区？')
-      await view.act(async () => { vi.advanceTimersByTime(4_000) })
-      expect(view.container.textContent).not.toContain('确定要清空安全区？')
-    } finally {
-      await view.unmount()
-    }
-  })
-
-  it('clears the clean confirmation timeout on unmount', async () => {
-    vi.useFakeTimers()
-    const { form } = makeForm({ retentionDays: 1, confirmFileCount: 5000, confirmBytes: 2 * GB })
-    const view = await mountWith({ form })
-    await view.act(async () => { button(view.container, '立即清理安全区').click() })
-    expect(vi.getTimerCount()).toBeGreaterThan(0)
-
-    await view.unmount()
-    expect(vi.getTimerCount()).toBe(0)
-  })
 
   it('keeps the settings page usable with a localized render-error fallback', async () => {
     const React = await import('react')
@@ -245,7 +210,11 @@ describe('client audit regressions', () => {
         root.render(React.createElement(registered! as never, {
           view: 'page',
           t: (key: string) => {
-            if (key === 'loading') throw new Error('forced child render failure')
+            /*
+             * 让一个**必然被渲染**的 key 抛错，才能真的把子组件炸掉。
+             * `loading` 只在加载态渲染，v3 的慢路径下走不到。
+             */
+            if (key === 'settingsTitle') throw new Error('forced child render failure')
             return key === 'renderError' ? 'Settings could not be rendered.' : key
           },
         }))

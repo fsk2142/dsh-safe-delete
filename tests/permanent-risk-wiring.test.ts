@@ -19,7 +19,6 @@ describe('permanent-delete risk wiring', () => {
     const tool = createTools({
       stateDir: state,
       env: { home: root, workdir: work, dshHome: root, safeZoneDir: state, tmpdir: root },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',
@@ -57,7 +56,6 @@ describe('permanent-delete risk wiring', () => {
     const tool = createTools({
       stateDir: state,
       env: { home: root, workdir: work, dshHome: root, safeZoneDir: state, tmpdir: root },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',

@@ -10,8 +10,6 @@ function setup() {
   apply(ctx as never, {
     homeDir: root,
     stateDir: `${root}/state`,
-    autoPrune: false,
-    deleteDestination: 'safe-zone',
   })
   return ctx
 }

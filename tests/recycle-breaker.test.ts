@@ -10,6 +10,7 @@ import {
   recycleIsTripped,
   resetRecycleBreaker,
 } from '../src/recycle'
+import { createTools } from '../src/tools'
 import { scratchDir } from './support/tmpdir'
 
 /**
@@ -158,12 +159,17 @@ describe('recycle breaker', { timeout: 30_000 }, () => {
  * 回收失败时文件必须留在原地。
  *
  * 熔断只是让后续调用快速返回，**不改变**「失败就不动文件」的语义。
+ *
+ * 注意：这里不能调真实的 `moveToSystemRecycleBin` —— 它会把文件**真的**移进
+ * 回收站，`existsSync` 自然变 false，测的就不是"失败时保留"了。
+ * 用 `createTools` 注入一个恒失败的 recycler 来验证工具层的行为。
  */
 describe('failed recycle keeps the file untouched regardless of breaker state', () => {
-  it('leaves every file in place when recycling is impossible', async () => {
+  it('leaves every file in place when the recycler fails', async () => {
     resetRecycleBreaker()
     const root = scratchDir('dsd-keep-')
     const work = join(root, 'work')
+    const state = join(root, 'state')
     mkdirSync(work, { recursive: true })
 
     const files: string[] = []
@@ -173,11 +179,24 @@ describe('failed recycle keeps the file untouched regardless of breaker state', 
       files.push(file)
     }
 
+    const tool = createTools({
+      stateDir: state,
+      env: { home: join(root, 'home'), workdir: work, dshHome: join(root, 'home', '.dsh'), safeZoneDir: state, tmpdir: join(root, 'tmp') },
+      confirmFileCount: 0,
+      confirmBytes: 0,
+      permanentDeleteRisk: { status: 'safe', risky: false },
+      requestApproval: async () => 'allowed-once',
+      recyclerMany: () => ({ ok: false, recycled: 0, reason: 'shell unavailable', failedPaths: files }),
+    } as never).find((t) => t.name === 'safe_delete')!
+
+    const result = (await tool.execute({ paths: files } as never)) as { ok: boolean; text: string }
+
+    expect(result.ok, '回收失败必须报失败').toBe(false)
+    expect(result.text).toMatch(/kept untouched|unverified status/i)
     for (const target of files) {
-      const outcome = moveToSystemRecycleBin(target)
-      // 目标不存在于回收站路径的模拟下，失败是预期的；关键是文件仍在。
-      expect(existsSync(target)).toBe(true)
-      void outcome
+      expect(existsSync(target), `${target} 必须留在原地`).toBe(true)
     }
   })
 })
+
+

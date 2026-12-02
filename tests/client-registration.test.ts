@@ -27,10 +27,14 @@ describe('client apply', () => {
     expect(inject).toEqual(['slots', 'locale'])
   })
 
-  it('requests remote together with remote.settings via ctx.inject', () => {
-    // `ctx.remote.settings` 是两步属性求值：先 `remote`，再 `settings`。
-    // 只请求 `remote.settings` 会在第一步抛
-    // `cannot get property "remote" without inject` —— 0.2.12 的诊断原文。
+  it('requests the remote service and reads settings from it', () => {
+    /*
+     * v3.0.0 把服务获取拆成两步 `ctx.inject`：
+     * 先 `['remote']`（从中取 `remote.settings`），再 `['configForms', 'slots']`。
+     *
+     * 这样避免了旧写法的两步属性求值问题
+     * （只请求 `remote.settings` 会在第一步抛 "cannot get property remote without inject"）。
+     */
     const ctx = makeFakeCtx()
     const requested: string[][] = []
     const original = ctx.inject
@@ -39,9 +43,12 @@ describe('client apply', () => {
       return original?.(services, callback)
     }
     apply(ctx as never)
-    const remoteRequest = requested.find((s) => s.includes('remote.settings'))
-    expect(remoteRequest).toBeDefined()
-    expect(remoteRequest).toContain('remote')
+    // 必须单独请求 `remote`（而不是把 `remote.settings` 当成一个服务名）。
+    expect(requested.some((s) => s.includes('remote')), '应先注入 remote 服务').toBe(true)
+    expect(
+      requested.some((s) => s.includes('remote.settings')),
+      '不该把 remote.settings 当成独立服务名',
+    ).toBe(false)
   })
 
   it('registers on plugins.bundle.config, keyed by the package name', () => {
@@ -93,7 +100,7 @@ describe('client apply', () => {
     const ctx = makeFakeCtx()
     let snapshot = {
       status: 'ready' as const,
-      value: { retentionDays: 6, confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 },
+      value: { confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 },
       revision: 3,
       writable: true,
     }
@@ -137,11 +144,11 @@ describe('client apply', () => {
         await act(async () => {
           root.render(React.createElement(SafeZoneSettings as never, { dependencies: { form: form as never } }))
         })
-        snapshot = { ...snapshot, value: { ...snapshot.value, retentionDays: 7 } }
+        snapshot = { ...snapshot, value: { ...snapshot.value, confirmFileCount: 7777 } }
         await act(async () => {
           for (const listener of [...listeners]) listener()
         })
-        expect(container.querySelector<HTMLInputElement>('#dsd-retentionDays')?.value).toBe('7')
+        expect(container.querySelector<HTMLInputElement>('#dsd-confirmFileCount')?.value).toBe('7777')
       } finally {
         await act(async () => { root.unmount() })
       }
@@ -155,3 +162,4 @@ describe('client apply', () => {
     }
   })
 })
+

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -25,10 +25,8 @@ function deps(overrides: Record<string, unknown> = {}) {
       safeZoneDir: join(root, 'state'),
       tmpdir: join(root, 'not-the-temp'),
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    crossVolumeCopy: false,
     destination: 'recycle-bin',
     requestApproval: async () => 'allowed-once',
     ...overrides,
@@ -100,7 +98,11 @@ ot /0 entries/ —— 那在 stats 开启时也成立（会显示
     expect(result.text).not.toMatch(/\\d+ entries,/)
   })
 
-  it('falls back to the safe zone when the recycler fails', async () => {
+  it('keeps every file untouched when the recycler fails, never falling back', async () => {
+    /*
+     * v3.0.0 取消了安全区回落。批级失败时文件必须原地保留，
+     * 结果必须是失败而不是"换个地方存起来了"。
+     */
     const file = join(root, 'd.txt')
     writeFileSync(file, 'x')
 
@@ -117,7 +119,9 @@ ot /0 entries/ —— 那在 stats 开启时也成立（会显示
       text: string
     }
 
-    expect(result.ok).toBe(true)
-    expect(result.text).toMatch(/safe zone/i)
+    expect(result.ok).toBe(false)
+    expect(result.text).toMatch(/kept untouched/i)
+    expect(result.text).not.toMatch(/safe zone/i)
+    expect(existsSync(file), '失败后文件必须还在').toBe(true)
   })
 })

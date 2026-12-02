@@ -23,7 +23,7 @@ import { assessQuota, resetQuotaCache } from '../src/recycle'
 
 describe('D14：策略与配额缓存必须有 TTL', () => {
   it('quota results expire instead of living for the whole process', () => {
-    const src = readFileSync('src/recycle.ts', 'utf8')
+    const src = readFileSync('src/recycle/quota.ts', 'utf8')
     expect(src, '配额缓存需要 TTL 常量').toMatch(/QUOTA_CACHE_TTL_MS|quotaCacheAt|CACHE_TTL|ttl/i)
   })
 
@@ -44,14 +44,15 @@ describe('D14：策略与配额缓存必须有 TTL', () => {
   })
 
   it('re-reads the policy after a forced refresh', () => {
-    const src = readFileSync('src/recycle.ts', 'utf8')
+    const src = readFileSync('src/recycle/quota.ts', 'utf8')
     expect(src, '必须提供显式的失效入口供高风险操作前调用').toMatch(/resetQuotaCache|invalidate/)
   })
 
   it('documents that the quota verdict must be refreshed before a risky delete', () => {
-    const src = readFileSync('src/recycle.ts', 'utf8')
+    const src = readFileSync('src/recycle/quota.ts', 'utf8')
     // 策略侧没有缓存（每次调用现读），所以这里只守"配额侧有显式失效入口"。
     expect(src, '高风险删除前必须有办法让旧结论失效').toMatch(/resetQuotaCache/)
     expect(src, 'TTL 必须是显式常量，不能散落魔法数').toMatch(/QUOTA_CACHE_TTL_MS = /)
   })
 })
+

@@ -112,18 +112,10 @@ for (const [file, text] of sources) {
   }
 }
 /*
- * **由子进程加载**的入口不算"无人导入"。
- *
- * `cleanup-worker.ts` 是被 `spawn(process.execPath, [workerPath, ...])` 执行的
- * 独立入口 —— 没有任何文件 `import` 它，但它是必需的：tsdown 有一个独立
- * entry，且 `src/cleanup.ts` 在运行时按路径找它。
- *
- * 除静态 import 之外，"被运行时按路径加载"也是真实的使用方式。扫描器不认识
- * 这一种就会把它报成死文件，然后有人照着报告删掉 —— 清理会**静默失效**。
- *
- * 注意路径形态：`rel()` 返回相对仓库根的路径，带 `src/` 前缀。
+ * 运行时按路径动态加载（不经过静态 import）的源文件豁免名单。
+ * v3.0.0 移除安全区后台清理 worker 后当前为空；若未来新增独立子进程入口再登记到此。
  */
-const RUNTIME_ENTRIES = new Set(['src/cleanup-worker.ts']);
+const RUNTIME_ENTRIES = new Set();
 
 const orphanFiles = srcFiles.filter(
   (file) =>

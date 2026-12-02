@@ -42,17 +42,20 @@ function setup() {
 describe('D03：斜杠命令不得用恒批准桩处理需要确认的删除', () => {
   it('does not wire an always-allow approval stub into the command adapter', () => {
     /*
-     * 静态断言：`commandAdapter` 这一段不该把模型管线的桩直接传下去。
-     * 修复前这里传的是 `requestApproval`（恒 allowed-once）。
+     * 静态断言：斜杠命令段不该把模型管线的桩直接传下去。
+     *
+     * 模型工具的 `allowed-once` 是对的（前提是 `tools/pre-execute` 已经问过），
+     * 但 `/safe-delete <路径>` 走宿主 commands 服务，**不经过**那条钩子。
+     * 这里用源码断言钉住斜杠命令那一段必须自己拒绝，而不是共用恒放行桩。
      */
     const src = readFileSync('src/index.ts', 'utf8')
-    const start = src.indexOf('const commandAdapter')
-    expect(start, '应能找到 commandAdapter').toBeGreaterThan(0)
+    const start = src.indexOf("name: 'safe-delete'")
+    expect(start, '应能找到斜杠命令注册段').toBeGreaterThan(0)
     const block = src.slice(start, start + 2600)
     expect(
       block,
-      '斜杠命令必须有自己的、会拒绝的审批实现，而不是共用模型管线的桩',
-    ).toMatch(/requestApproval: async \(reason: string\)/)
+      '斜杠命令必须有自己的、会拒绝的审批实现，而不是复用模型管线的恒放行桩',
+    ).toMatch(/requestApproval:[\s\S]{0,120}'(?:rejected|unavailable)'/)
   })
 
   it('the slash command refuses a delete that the core wants confirmed', async () => {

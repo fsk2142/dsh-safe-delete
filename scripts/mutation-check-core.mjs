@@ -13,13 +13,26 @@ const original = readFileSync(TARGET, 'utf8')
 const mutations = [
   {
     label: '去掉盘符根检查',
-    from: 'if (isDriveRoot(target)) return',
-    to: 'if (false) return',
+    // v3 起同时校验目标与父目录的真实路径（防 `C:\..` 之类的绕行）。
+    from: 'if (isDriveRoot(target) || isDriveRoot(realParentTarget)) {',
+    to: 'if (false) {',
   },
   {
     label: '去掉安全区自身检查',
-    from: 'if (isInsideStateDir(target, stateDir) || isInsideStateDir(stateDir, target)) {',
-    to: 'if (false) {',
+    /*
+     * v3 的判定扩成六项（目标/父目录 × 配置路径/真实路径），六个条件是**互相
+     * 兜底**的：只关掉其中一个，其余仍会拦住同一次删除，测试自然还是绿的。
+     * 所以这里必须把整块条件一起短路，才能验证"这段逻辑有人看着"。
+     */
+    from: `  if (
+    isInsideStateDir(target, stateDir) ||
+    isInsideStateDir(stateDir, target) ||
+    isInsideStateDir(realParentTarget, stateDir) ||
+    isInsideStateDir(stateDir, realParentTarget) ||
+    isInsideStateDir(realParentTarget, realStateDir) ||
+    isInsideStateDir(realStateDir, realParentTarget)
+  ) {`,
+    to: '  if (false) {',
   },
   {
     label: '去掉存在性检查',

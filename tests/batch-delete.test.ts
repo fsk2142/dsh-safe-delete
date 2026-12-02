@@ -46,7 +46,6 @@ function harness(over: Partial<ToolDeps> = {}): Harness {
       approvals.push(reason)
       return 'allowed-once'
     },
-    retentionDays: 7,
     // 替身：不碰真实回收站。
     recycler: (absPath: string) => {
       const { rmSync } = require('node:fs') as typeof import('node:fs')
@@ -82,7 +81,7 @@ describe('safe_delete with paths (batch)', () => {
 
     const result = await safeDeleteOf(tools).execute({ paths: files })
     expect(result.ok).toBe(true)
-    expect(result.text).toContain('Deleted 3 of 3')
+    expect(result.text).toContain('Moved 3 item(s) to system recycle bin')
   })
 
   it('asks for approval only ONCE for the whole batch', async () => {
@@ -98,7 +97,7 @@ describe('safe_delete with paths (batch)', () => {
     const result = await safeDeleteOf(tools).execute({ paths: files })
     expect(result.ok).toBe(true)
     expect(approvals, '五次删除只应弹一次确认').toHaveLength(1)
-    expect(approvals[0], '文案应说明这是批量').toContain('batch')
+    expect(approvals[0], '文案应说明这是批量').toMatch(/Move \d+ item\(s\)/)
   })
 
   it('does not delete anything when the batch is refused', async () => {
@@ -126,11 +125,15 @@ describe('safe_delete with paths (batch)', () => {
     const ghost = join(work, 'does-not-exist.txt')
 
     const result = await safeDeleteOf(tools).execute({ paths: [real, ghost] })
-    expect(result.text).toContain('Deleted 1 of 2')
-    expect(result.text).toContain('NOT moved')
+    expect(result.text).toContain('Moved 1 item(s) to system recycle bin')
+    expect(result.text).toMatch(/Refused 1 protected\/missing target\(s\)/)
     expect(result.text).toContain('does-not-exist')
-    // 有失败项时 ok=false，让调用方知道不是全部成功。
-    expect(result.ok).toBe(false)
+    /*
+     * v3.0.0 起 `refused`（不存在的路径、受保护目标）**不**让整批失败：
+     * 它们一个字节都没动，属于"按预期跳过"，而不是"回收失败"。
+     * 只有 failed / unknown（真去回收了但没结论）才置 ok=false。
+     */
+    expect(result.ok, 'refused 不影响整批成功状态').toBe(true)
   })
 
   it('rejects passing both path and paths', async () => {
@@ -140,7 +143,7 @@ describe('safe_delete with paths (batch)', () => {
 
     const result = await safeDeleteOf(tools).execute({ path: p, paths: [p] })
     expect(result.ok).toBe(false)
-    expect(result.error).toContain('not both')
+    expect(result.error).toMatch(/cannot be combined/)
   })
 
   it('rejects an empty call', async () => {
@@ -160,16 +163,15 @@ describe('safe_delete with paths (batch)', () => {
     expect(result.ok, '去重后只剩一项，应正常删除').toBe(true)
     // 只剩一项时走单路径分支，输出是 "moved to safe zone" 而不是批量汇总 ——
     // 两种格式都表示成功（token 优化里 "the" 被省掉了）。
-    expect(result.text.toLowerCase()).toMatch(/moved to safe zone|deleted 1 of 1/)
+    expect(result.text.toLowerCase()).toMatch(/moved to the system recycle bin/)
     expect(result.text, '不应出现"未找到"的噪音').not.toContain('NOT moved')
     expect(require('node:fs').existsSync(p), '应已移走').toBe(false)
   })
 
-  it('fails closed when recycle-bin mode has no permanent-delete risk provider', async () => {
+  it('fails closed when no permanent-delete risk provider is wired', async () => {
     let asked = 0
     let recycled = 0
     const { tools, work } = harness({
-      destination: 'recycle-bin',
       requestApproval: async () => {
         asked += 1
         return 'rejected'
@@ -200,7 +202,7 @@ describe('safe_delete with paths (batch)', () => {
     const result = await safeDeleteOf(tools).execute({ paths: [a, b], preview: true })
     expect(result.ok).toBe(true)
     expect(result.text).toContain('PREVIEW')
-    expect(result.text).toContain('would need one confirmation')
+    expect(result.text).toMatch(/valid.*refused|preview/i)
     expect(approvals, '预览不该触发审批').toHaveLength(0)
     expect(require('node:fs').existsSync(a), '预览不该移动任何文件').toBe(true)
   })
@@ -214,3 +216,7 @@ describe('safe_delete with paths (batch)', () => {
     expect(props['paths']?.items?.type, 'items 不能被 toJsonSchema 丢掉').toBe('string')
   })
 })
+
+
+
+

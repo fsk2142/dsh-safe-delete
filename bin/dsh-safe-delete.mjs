@@ -168,7 +168,7 @@ export async function createCliDeleteContext(options) {
     confirmBytes: cfg.confirmBytes,
     permanentDeleteRisk: () => detectRisk(),
     makeMeasureBounded: () => makeMeasure(),
-    requestApproval: async () => 'rejected',
+    requestApproval: async () => 'unavailable',
     now: options.now ?? (() => Date.now()),
   }
 }
@@ -185,15 +185,54 @@ function humanBytes(bytes) {
   return `${value.toFixed(1)} ${units[index]}`
 }
 
+function parseGlobalArgs(argv) {
+  const rest = []
+  let stateDirOverride
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--state-dir') {
+      const value = argv[i + 1]
+      if (typeof value !== 'string' || value === '' || value.startsWith('--')) {
+        throw new Error('--state-dir requires a non-empty path value')
+      }
+      stateDirOverride = path.resolve(value)
+      i += 1
+      continue
+    }
+    if (arg.startsWith('--state-dir=')) {
+      const value = arg.slice('--state-dir='.length)
+      if (value === '') throw new Error('--state-dir requires a non-empty path value')
+      stateDirOverride = path.resolve(value)
+      continue
+    }
+    rest.push(arg)
+  }
+  return { rest, stateDirOverride }
+}
+
 async function main(argv) {
-  const [command, ...rest] = argv
+  let parsed
+  try {
+    parsed = parseGlobalArgs(argv)
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}
+`)
+    return 2
+  }
+
+  const [command, ...rest] = parsed.rest
   if (command === undefined || command === 'help' || command === '--help' || command === '-h') {
     process.stdout.write(USAGE)
     return 0
   }
 
   const cfg = readConfigDefaults()
-  const stateDir = cfg.stateDir !== undefined ? path.resolve(cfg.stateDir) : defaultStateDir()
+  const stateDir =
+    parsed.stateDirOverride !== undefined
+      ? parsed.stateDirOverride
+      : cfg.stateDir !== undefined
+        ? path.resolve(cfg.stateDir)
+        : defaultStateDir()
 
   if (command === 'status') {
     const { canRecycle, detectPermanentDeleteRisk, recycleIsTripped } = await import('../lib/recycle.js')
@@ -251,7 +290,7 @@ async function main(argv) {
       return 1
     }
     if (result.kind === 'preview') {
-      process.stdout.write(`${describePreview(result, 0, 'recycle-bin')}\n`)
+      process.stdout.write(`${describePreview(result)}\n`)
       return 0
     }
     process.stdout.write(`${describeRecycled(result)}\n`)

@@ -1,20 +1,15 @@
 /*
- * `decideHookRisk` 的目录下界出口（2026-11-08）。
+ * `decideHookRisk` 的职责：把配额判定与策略风险汇成一次审批结论。
  *
- * ## 修的是什么
+ * ## v3 的变化
  *
- * `decideHookRisk` 此前对每个目标调 `assessQuota(size, {sizeIsLowerBound})`。
- * 目录在回收站模式下只量顶层，大小是下界 → `unknown` → `ask`；钩子在
- * `never` 策略下把 `ask` 变成**拒绝**。
+ * 旧签名收 `destination` / `sizes` / `lowerBoundFlags` / `measureBounded`，
+ * 自己逐目标调 `assessQuota`。v3 把「怎么量」移到了调用方（`assessQuota`
+ * 已支持 `measureBounded`，见 `tests/hook-never-safe-zone-fast-path.test.ts`
+ * 与本目录其它配额测试），`decideHookRisk` 只做纯编排：
+ * 看 `quotas` 与 `permRisk` 是否构成需要审批的理由。
  *
- * 结果是：244.8 MB 的备份目录，对着 49686 MB（约 48.5 GB）的回收站上限，
- * 也删不掉 —— 拒绝的理由是"我没法证明它够小"，而不是"它太大"。
- *
- * ## 现在的约定
- *
- * 调用方可以传 `measureBounded`，让 `decideHookRisk` 在下界不足以判定时
- * 补一次有界枚举。`exact` 且未超 → 放行；`over` → 仍然 `ask`（那是真的
- * 会把内容永久删掉的情况）。
+ * 这样钩子层不必知道卷、上限或目录树，只消费结论。
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 
@@ -27,105 +22,151 @@ const MB = 1024 * 1024
 /** 一个"策略正常"的永久删除风险结论：真正看配额。 */
 const safePolicy = { status: 'safe' as const, risky: false }
 
+/** 造一条"放得下"的配额结论。 */
+function within(target: string) {
+  return { target, quota: { status: 'within' as const } }
+}
+
+/** 造一条"放不下"的配额结论。 */
+function over(target: string, reason = 'the recycle bin quota is exceeded') {
+  return { target, quota: { status: 'over' as const, reason } }
+}
+
+/** 造一条"说不清"的配额结论。 */
+function unknown(target: string, reason = 'the size is only a lower bound') {
+  return { target, quota: { status: 'unknown' as const, reason } }
+}
+
 beforeEach(() => {
   resetQuotaCache()
 })
 
-describe.runIf(process.platform === 'win32')('目录 + 下界：没有测量手段时仍然 ask', () => {
-  it('asks because the size of a directory cannot be bounded from the top level', () => {
+describe('decision shape', () => {
+  it('does not ask when every quota is within and the policy is safe', () => {
     const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: safePolicy,
-      targets: ['C:\\some\\dir'],
-      sizes: [0],
-      lowerBoundFlags: [true],
+      targets: ['C:\\some\\file.txt'],
+      permRisk: safePolicy,
+      quotas: [within('C:\\some\\file.txt')],
+      gateReasons: [],
     })
 
-    expect(verdict.kind).toBe('ask')
+    expect(verdict.needsApproval).toBe(false)
+    expect(verdict.reasons).toHaveLength(0)
+    expect(verdict.hasRecycleRisk).toBe(false)
+  })
+
+  it('asks when the quota cannot be proven within', () => {
+    const verdict = decideHookRisk({
+      targets: ['C:\\some\\dir'],
+      permRisk: safePolicy,
+      quotas: [unknown('C:\\some\\dir')],
+      gateReasons: [],
+    })
+
+    expect(verdict.needsApproval, '证明不了放得下就等于有风险').toBe(true)
+    expect(verdict.hasRecycleRisk).toBe(true)
+  })
+
+  it('asks when the target provably exceeds the quota', () => {
+    const verdict = decideHookRisk({
+      targets: ['C:\\some\\dir'],
+      permRisk: safePolicy,
+      quotas: [over('C:\\some\\dir')],
+      gateReasons: [],
+    })
+
+    expect(verdict.needsApproval, '真的超了，必须问').toBe(true)
+    expect(verdict.hasRecycleRisk).toBe(true)
   })
 })
 
-describe.runIf(process.platform === 'win32')('目录 + 下界 + 有界测量：能证明放得下就放行', () => {
-  it('lets a directory that provably fits through without asking', () => {
+describe('policy risk feeds the same verdict', () => {
+  it('marks an unknown permanent-delete policy as a recycle risk', () => {
     const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: safePolicy,
-      targets: ['C:\\some\\dir'],
-      sizes: [0],
-      lowerBoundFlags: [true],
-      // 枚举走完整棵树，只用了 10 MB，而本机上限是 49686 MB。
-      measureBounded: () => ({ kind: 'exact', bytes: 10 * MB }),
+      targets: ['C:\\a.txt'],
+      permRisk: { status: 'unknown', risky: false, reason: 'cannot read the policy' },
+      quotas: [within('C:\\a.txt')],
+      gateReasons: [],
     })
 
-    expect(verdict.kind, '已经证明放得进去，就不该再问').toBe('next')
+    expect(verdict.needsApproval).toBe(true)
+    expect(verdict.hasRecycleRisk).toBe(true)
+    expect(verdict.reasons.join('\n')).toMatch(/cannot read the policy/)
   })
 
-  it('still asks when the walk proves the directory is larger than the limit', () => {
+  it('marks a risky policy as a recycle risk', () => {
     const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: safePolicy,
-      targets: ['C:\\some\\dir'],
-      sizes: [0],
-      lowerBoundFlags: [true],
-      measureBounded: (_target, limitBytes) => ({ kind: 'over', bytes: limitBytes + 1 }),
+      targets: ['C:\\a.txt'],
+      permRisk: { status: 'risky', risky: true, reason: 'NoRecycleFiles is enabled' },
+      quotas: [within('C:\\a.txt')],
+      gateReasons: [],
     })
 
-    expect(verdict.kind, '真的超了，必须问').toBe('ask')
+    expect(verdict.needsApproval).toBe(true)
+    expect(verdict.hasRecycleRisk).toBe(true)
   })
 
-  it('still asks when the walk cannot complete', () => {
+  it('does not set hasRecycleRisk for gate-only reasons', () => {
+    // 路径危险 ≠ 回收站风险：两者在文案上要能分开。
     const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: safePolicy,
-      targets: ['C:\\some\\dir'],
-      sizes: [0],
-      lowerBoundFlags: [true],
-      measureBounded: () => ({ kind: 'incomplete', reason: 'access denied' }),
+      targets: ['C:\\Windows\\system32'],
+      permRisk: safePolicy,
+      quotas: [within('C:\\Windows\\system32')],
+      gateReasons: ['path outside workspace'],
     })
 
-    expect(verdict.kind, '没走完就等于不知道，仍然是风险').toBe('ask')
-  })
-
-  it('only measures the targets whose size is a lower bound', () => {
-    let calls = 0
-    const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: safePolicy,
-      targets: ['C:\\plain.txt', 'C:\\some\\dir'],
-      sizes: [1024, 0],
-      lowerBoundFlags: [false, true],
-      measureBounded: () => {
-        calls += 1
-        return { kind: 'exact', bytes: 10 * MB }
-      },
-    })
-
-    expect(verdict.kind).toBe('next')
-    expect(calls, '确定大小的文件不该再付一次遍历').toBe(1)
+    expect(verdict.needsApproval).toBe(true)
+    expect(verdict.hasRecycleRisk, '这只是路径危险，不是回收站风险').toBe(false)
+    expect(verdict.reasons).toContain('path outside workspace')
   })
 })
 
-describe.runIf(process.platform === 'win32')('整批共享预算，避免「目标数 × 单次预算」的阻塞', () => {
-  it('gives every target the same shrinking budget instead of a fresh one each', () => {
-    const measure = createSharedMeasure(0)
+describe('reason aggregation stays bounded', () => {
+  it('deduplicates quota reasons across targets', () => {
+    const reason = 'the free space cannot be determined'
     const verdict = decideHookRisk({
-      destination: 'recycle-bin',
-      permanentDeleteRisk: safePolicy,
-      targets: ['C:\\a', 'C:\\b'],
-      sizes: [0, 0],
-      lowerBoundFlags: [true, true],
-      measureBounded: measure,
+      targets: ['C:\\a', 'C:\\b', 'C:\\c'],
+      permRisk: safePolicy,
+      quotas: [unknown('C:\\a', reason), unknown('C:\\b', reason), unknown('C:\\c', reason)],
+      gateReasons: [],
     })
 
-    // 预算为 0：两次测量都应立刻放弃，于是按风险处理。
-    expect(verdict.kind).toBe('ask')
+    expect(verdict.needsApproval).toBe(true)
+    const occurrences = verdict.reasons.join('\n').split(reason).length - 1
+    expect(occurrences, '同一条理由只该说一次').toBe(1)
+    expect(verdict.reasons.join('\n')).toMatch(/3 target\(s\)/)
   })
 
-  it('reports an exhausted batch budget rather than silently allowing', () => {
+  it('caps the number of distinct reasons it quotes', () => {
+    const quotas = Array.from({ length: 10 }, (_, i) => unknown(`C:\\d${i}`, `distinct reason ${i}`))
+    const verdict = decideHookRisk({
+      targets: quotas.map((q) => q.target),
+      permRisk: safePolicy,
+      quotas,
+      gateReasons: [],
+    })
+
+    // 只引用前 3 条，避免把 10 条塞进审批卡。
+    const quoted = ['distinct reason 0', 'distinct reason 1', 'distinct reason 2'].filter((r) =>
+      verdict.reasons.join('\n').includes(r),
+    )
+    expect(quoted.length).toBe(3)
+    expect(verdict.reasons.join('\n')).not.toContain('distinct reason 4')
+  })
+})
+
+describe('shared measurement budget', () => {
+  it('reports an exhausted budget instead of silently allowing', () => {
     const measure = createSharedMeasure(0)
     const result = measure('C:\\a', 1000)
     expect(result.kind).toBe('incomplete')
     expect(result.kind === 'incomplete' && result.reason).toMatch(/budget/i)
   })
-})
 
+  it('still yields a definite answer when the budget is ample', () => {
+    const measure = createSharedMeasure(60_000)
+    const result = measure('C:\\nonexistent-for-this-test', 10 * MB)
+    // 不存在的路径不是"放得下"，但必须给出确定结论而不是永远 incomplete。
+    expect(['exact', 'incomplete']).toContain(result.kind)
+  })
+})

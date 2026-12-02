@@ -62,7 +62,6 @@ async function recycleMany(count: number): Promise<string> {
   const tool = createTools({
     stateDir,
     env: { home: root, workdir: root, dshHome: root, safeZoneDir: stateDir },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
     destination: 'recycle-bin',
@@ -107,7 +106,6 @@ describe('D10：回收站模式的输出必须有数量上限', () => {
     const tool = createTools({
       stateDir,
       env: { home: root, workdir: root, dshHome: root, safeZoneDir: stateDir },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',

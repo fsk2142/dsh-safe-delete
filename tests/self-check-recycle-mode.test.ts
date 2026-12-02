@@ -30,10 +30,8 @@ function base(overrides: Record<string, unknown> = {}) {
       safeZoneDir: join(root, 'state'),
       tmpdir: join(root, 'not-the-temp'),
     },
-    retentionDays: 1,
     confirmFileCount: 0,
     confirmBytes: 0,
-    crossVolumeCopy: false,
     destination: 'recycle-bin',
     requestApproval: async () => 'allowed-once',
     recyclerMany: (paths: readonly string[]) => ({ ok: true, recycled: paths.length }),
@@ -84,8 +82,12 @@ describe('batch quota check wiring', () => {
   })
 })
 
-describe('confirm thresholds in recycle mode', () => {
-  it('does not fire confirmBytes for a single big file', async () => {
+describe('confirm thresholds in v3 (single recycle-bin destination)', () => {
+  it('fires confirmBytes when a file exceeds the configured limit', async () => {
+    /*
+     * v3.0.0 取消了「回收站模式下阈值失效」这条取舍 —— 既然没有安全区了，
+     * 用户设的 confirmBytes 就是唯一的规模闸门，必须始终生效。
+     */
     const file = join(root, 'big.bin')
     writeFileSync(file, Buffer.alloc(4096))
 
@@ -101,18 +103,17 @@ describe('confirm thresholds in recycle mode', () => {
 
     await tool.execute({ path: file } as never)
 
-    // 回收站模式下两个阈值都失效 —— 用户明确选了这个取舍。
-    expect(asked).toBe(false)
+    expect(asked, '超过 confirmBytes 必须弹卡').toBe(true)
   })
 
-  it('still fires confirmBytes in safe-zone mode', async () => {
-    const file = join(root, 'big2.bin')
-    writeFileSync(file, Buffer.alloc(4096))
+  it('does not fire when the file is under the limit', async () => {
+    const file = join(root, 'small2.bin')
+    writeFileSync(file, Buffer.alloc(16))
 
     let asked = false
     const tool = safeDelete({
-      destination: 'safe-zone',
-      confirmBytes: 1,
+      confirmBytes: 4096,
+      permanentDeleteRisk: { status: 'safe', risky: false },
       requestApproval: async () => {
         asked = true
         return 'allowed-once'
@@ -121,6 +122,6 @@ describe('confirm thresholds in recycle mode', () => {
 
     await tool.execute({ path: file } as never)
 
-    expect(asked).toBe(true)
+    expect(asked, '未超阈值不该打扰用户').toBe(false)
   })
 })

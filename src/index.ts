@@ -18,6 +18,7 @@ import { parseCommand } from './command'
 import { runCommand } from './commands'
 import { Config, unwrapConfig, type SafeDeleteConfig as SchemaConfig } from './config'
 import {
+  type ApprovalOutcome,
   captureTargetSnapshot,
   decideGate,
   deletePath,
@@ -33,6 +34,7 @@ import {
   assessQuota,
   canRecycle,
   createPermanentDeleteRiskProvider,
+  detectPermanentDeleteRisk,
   recycleBreakerCooldownMs,
   recycleIsTripped,
   type PermanentDeleteRisk,
@@ -81,7 +83,9 @@ export interface PluginContext {
 
 interface ToolExecution {
   name?: string
-  arguments?: Record<string, unknown>
+  arguments?: Record<string, unknown> | null
+  agent?: { session?: unknown }
+  session?: unknown
 }
 
 interface CommandRegistry {
@@ -95,9 +99,9 @@ interface CommandRegistry {
 
 const executionSnapshots = new WeakMap<object, DeleteExecutionSnapshot>()
 
-function resolveDshHome(): string {
+function resolveDshHome(home: string = os.homedir()): string {
   const env = process.env['DSH_HOME']
-  return env !== undefined && env !== '' ? path.resolve(env) : path.join(os.homedir(), '.dsh')
+  return env !== undefined && env !== '' ? path.resolve(env) : path.join(home, '.dsh')
 }
 
 function readNum(raw: unknown, fallback: number): number {
@@ -189,34 +193,76 @@ export function decideHookRisk(input: {
 }
 
 export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
-  const dshHome = resolveDshHome()
-  const stateDir = (): string => {
-    const configured = readStr(config['stateDir'], '')
-    return configured !== '' ? path.resolve(configured) : path.join(dshHome, '.dsh-safe-delete')
-  }
-  const confirmFileCount = (): number => readNum(config['confirmFileCount'], DEFAULT_CONFIRM_FILES)
-  const confirmBytes = (): number => readNum(config['confirmBytes'], DEFAULT_CONFIRM_BYTES)
-  const blockShellDeletes = readBool(config['blockShellDeletes'], true)
-  const blockProtectedWrites = readBool(config['blockProtectedWrites'], true)
+  if (ctx === null || ctx === undefined || typeof ctx !== 'object') return
+  const cfg: SafeDeleteConfig = config !== null && typeof config === 'object' ? config : {}
 
-  const envOf = (): ClassifyEnv => ({
-    home: os.homedir(),
-    workdir: process.cwd(),
-    dshHome,
-    safeZoneDir: stateDir(),
-  })
+  const safeGet = (service: string): unknown => {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get(service) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const homeOf = (): string => readStr(cfg['homeDir'], os.homedir())
+  const dshHomeOf = (): string => resolveDshHome(homeOf())
+  const stateDir = (): string => {
+    const configured = readStr(cfg['stateDir'], '')
+    return configured !== '' ? path.resolve(configured) : path.join(dshHomeOf(), '.dsh-safe-delete')
+  }
+  const confirmFileCount = (): number => readNum(cfg['confirmFileCount'], DEFAULT_CONFIRM_FILES)
+  const confirmBytes = (): number => readNum(cfg['confirmBytes'], DEFAULT_CONFIRM_BYTES)
+  const blockShellDeletes = readBool(cfg['blockShellDeletes'], true)
+  const blockProtectedWrites = readBool(cfg['blockProtectedWrites'], true)
+
+  const envOf = (): ClassifyEnv => {
+    const home = homeOf()
+    return {
+      home,
+      workdir: process.cwd(),
+      dshHome: resolveDshHome(home),
+      safeZoneDir: stateDir(),
+    }
+  }
+
+  const logger = (safeGet('logger') ?? (ctx as { logger?: { warn?: (msg: string, cause?: unknown) => void } }).logger) as
+    | { warn?: (msg: string, cause?: unknown) => void }
+    | undefined
+
+  const approvalPolicy = (session: unknown): 'ask' | 'never' | 'absent' => {
+    const approval = safeGet('approval') as
+      | { effectivePolicy?: (session: unknown) => unknown; overrideOf?: (session: unknown) => unknown }
+      | undefined
+    if (approval === undefined || approval === null) return 'absent'
+    try {
+      const policy = approval.effectivePolicy?.(session)
+      if (policy === 'ask' || policy === 'never') return policy
+      const override = approval.overrideOf?.(session)
+      if (override === 'ask' || override === 'never') return override
+    } catch {
+      /* 取不到就按保守判断 */
+    }
+    return 'ask'
+  }
 
   // 启动时提醒 v2.x 遗留安全区目录（只提醒，不自动删除）
-  const legacyAtBoot = inspectLegacySafeZone(stateDir())
-  if (legacyAtBoot.exists) {
-    const logger = ctx.get?.('logger') as { warn?: (msg: string) => void } | undefined
-    logger?.warn?.(
-      `[dsh-safe-delete] Detected ${legacyAtBoot.itemCount} leftover v2.x safe-zone item(s) in ${legacyAtBoot.itemsDir}. ` +
-        'v3.0.0 uses the system recycle bin directly; legacy items were kept untouched for manual recovery or cleanup.',
-    )
+  try {
+    const legacyAtBoot = inspectLegacySafeZone(stateDir())
+    if (legacyAtBoot.exists) {
+      logger?.warn?.(
+        `[dsh-safe-delete] Detected ${legacyAtBoot.itemCount} leftover v2.x safe-zone item(s) in ${legacyAtBoot.itemsDir}. ` +
+          'v3.0.0 uses the system recycle bin directly; legacy items were kept untouched for manual recovery or cleanup.',
+      )
+    }
+  } catch {
+    /* 启动检查不阻断插件加载 */
   }
 
-  const riskProvider = createPermanentDeleteRiskProvider()
+  const riskProvider = createPermanentDeleteRiskProvider({
+    detect: detectPermanentDeleteRisk,
+  })
+
+  const requestApproval = async (): Promise<ApprovalOutcome> => 'allowed-once'
 
   const tools = createTools({
     stateDir,
@@ -224,22 +270,31 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
     confirmFileCount,
     confirmBytes,
     permanentDeleteRisk: () => riskProvider(),
-    requestApproval: async () => 'allowed-once',
+    makeMeasureBounded: () => createSharedMeasure(),
+    requestApproval,
     executionSnapshot: (execution) => (execution === undefined || typeof execution !== 'object' || execution === null ? undefined : executionSnapshots.get(execution)),
   })
 
-  const toolsService = ctx.get?.('tools') as { register?: (tool: ToolDefinition) => (() => void) | void } | undefined
+  const toolsService = safeGet('tools') as { register?: (tool: ToolDefinition) => (() => void) | void } | undefined
   if (typeof toolsService?.register === 'function') {
     for (const tool of tools) {
-      toolsService.register(tool)
+      try {
+        toolsService.register(tool)
+      } catch (error) {
+        logger?.warn?.(
+          `[dsh-safe-delete] failed to register tool ${tool.name}: ${error instanceof Error ? error.message : String(error)}`,
+          error,
+        )
+      }
     }
   }
 
-  const promptService = ctx.get?.('systemPrompt') as
+  const promptService = safeGet('systemPrompt') as
     | { section?: (spec: { name: string; order?: number; text: string }) => unknown }
     | undefined
   if (typeof promptService?.section === 'function') {
-    promptService.section({
+    try {
+      promptService.section({
       name: 'dsh-safe-delete:policy',
       order: 200,
       text: [
@@ -249,7 +304,38 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
         '- Blocked shell deletes: do NOT retry, switch tools, or rename/encode around it. If an approval is rejected, ask the user what they want instead of looking for another route.',
         '- Deleted items go directly to the system recycle bin: restore them from your OS Recycle Bin / Trash.',
       ].join('\n'),
-    })
+      })
+    } catch (error) {
+      logger?.warn?.(
+        `[dsh-safe-delete] failed to register systemPrompt section: ${error instanceof Error ? error.message : String(error)}`,
+        error,
+      )
+    }
+  }
+
+  const hostLocale = (): string | undefined => {
+    try {
+      const settings = safeGet('settings') as { describe?: () => unknown } | undefined
+      const described = settings?.describe?.()
+      const rows = Array.isArray(described)
+        ? described
+        : (described as { namespaces?: unknown } | undefined)?.namespaces
+      if (!Array.isArray(rows)) return undefined
+      for (const row of rows) {
+        if (row === null || typeof row !== 'object') continue
+        const record = row as Record<string, unknown>
+        const ns = typeof record['ns'] === 'string' ? record['ns'] : record['id']
+        if (ns !== 'locale') continue
+        const value = record['value']
+        if (value !== null && typeof value === 'object') {
+          const pref = (value as Record<string, unknown>)['preference']
+          if (typeof pref === 'string') return pref
+        }
+      }
+    } catch {
+      /* 读不到就回退默认中文 */
+    }
+    return undefined
   }
 
   const attachCommand = (registry: CommandRegistry | undefined): void => {
@@ -272,16 +358,19 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
                   confirmBytes: confirmBytes(),
                   now: () => Date.now(),
                   permanentDeleteRisk: execCtx?.permanentDeleteRisk ?? (() => riskProvider()),
-                  requestApproval: async () => 'allowed-once',
+                  makeMeasureBounded: () => createSharedMeasure(),
+                  // 斜杠命令不经过 tools/pre-execute 钩子，也没有独立的审批弹窗通道：
+                  // 凡是需要审批的目标（危险路径、超阈值、永久删除风险或配额风险）必须 fail-closed 返回 unavailable。
+                  requestApproval: async () => 'unavailable',
                 },
               )
               if (!result.ok) return { ok: false, text: result.error }
-              if (result.kind === 'preview') return { ok: true, text: describePreview(result, 0, 'recycle-bin') }
+              if (result.kind === 'preview') return { ok: true, text: describePreview(result) }
               return { ok: true, text: describeRecycled(result) }
             },
-            readConfig: async () => unwrapConfig(config as unknown as SchemaConfig),
+            readConfig: async () => unwrapConfig(cfg as unknown as SchemaConfig),
             writeConfig: async (key, value) => {
-              const settings = ctx.get?.('settings') as
+              const settings = safeGet('settings') as
                 | { mutate?: (ns: string, ops: unknown[]) => Promise<{ ok?: boolean; error?: string }> }
                 | undefined
               if (typeof settings?.mutate !== 'function') {
@@ -316,6 +405,7 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
           },
           {
             permanentDeleteRisk: () => riskProvider(),
+            locale: hostLocale(),
           },
         ),
     })
@@ -324,17 +414,22 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
     try {
       ctx.inject(['commands'], (scoped) => attachCommand((scoped as { commands?: CommandRegistry }).commands))
     } catch {
-      attachCommand((ctx.get?.('commands') as CommandRegistry | undefined) ?? (ctx as { commands?: CommandRegistry }).commands)
+      attachCommand((safeGet('commands') as CommandRegistry | undefined) ?? (ctx as { commands?: CommandRegistry }).commands)
     }
   } else {
-    attachCommand((ctx.get?.('commands') as CommandRegistry | undefined) ?? (ctx as { commands?: CommandRegistry }).commands)
+    attachCommand((safeGet('commands') as CommandRegistry | undefined) ?? (ctx as { commands?: CommandRegistry }).commands)
   }
 
+  try {
   ctx.on?.('tools/pre-execute', async (rawExec: unknown, rawNext: unknown) => {
     const next = typeof rawNext === 'function' ? (rawNext as () => Promise<unknown>) : async () => ({ kind: 'allow' })
-    const exec = (rawExec ?? {}) as ToolExecution
+    const exec = (rawExec !== null && typeof rawExec === 'object' ? rawExec : {}) as ToolExecution
     const toolName = typeof exec.name === 'string' ? exec.name : ''
-    const args = exec.arguments
+    const args =
+      exec.arguments !== null && exec.arguments !== undefined && typeof exec.arguments === 'object'
+        ? (exec.arguments as Record<string, unknown>)
+        : undefined
+    const policy = approvalPolicy(exec.agent?.session ?? exec.session)
 
     // 1. Intercept bare shell / code / terminal deletions
     if (blockShellDeletes && Object.prototype.hasOwnProperty.call(SHELL_TOOLS, toolName)) {
@@ -347,9 +442,10 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
         } catch {
           const key = `${toolName}:parse-error:${commandFingerprint(rawText)}`
           const count = recordDenial(key)
-          appendAudit(stateDir(), { event: 'ask', tool: toolName, detail: 'command parser threw; requiring approval' })
+          const decisionKind = policy === 'never' ? 'deny' : 'ask'
+          appendAudit(stateDir(), { event: decisionKind, tool: toolName, detail: 'command parser threw; fail-closed' })
           return {
-            kind: 'ask',
+            kind: decisionKind,
             reason: `Command parser could not safely analyze ${toolName} input; confirm before running.${appliesStop(key) ? stopClause(count) : ''}`,
           }
         }
@@ -363,7 +459,20 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
               reason: buildInterceptReason({ toolName, target: verdict.target, confidence: 'identified', count }),
             }
           }
-          appendAudit(stateDir(), { event: 'ask', tool: toolName, detail: `unverifiable or dynamic deletion (${verdict.confidence})` })
+          if (verdict.confidence === 'identified') {
+            // 已识别删除构造但目标无法静态解析（变量 / 通配符等）：ask 下问人，never 下必须拒绝
+            const decisionKind = policy === 'never' ? 'deny' : 'ask'
+            appendAudit(stateDir(), { event: decisionKind, tool: toolName, detail: 'identified deletion with unresolvable target' })
+            return {
+              kind: decisionKind,
+              reason: buildInterceptReason({ toolName, target: verdict.target, confidence: verdict.confidence, count }),
+            }
+          }
+          // unverifiable：未识别删除但也无法正向证明无害 —— ask 下问人，never 下放行
+          if (policy === 'never') {
+            return next()
+          }
+          appendAudit(stateDir(), { event: 'ask', tool: toolName, detail: 'unverifiable command' })
           return {
             kind: 'ask',
             reason: buildInterceptReason({ toolName, target: verdict.target, confidence: verdict.confidence, count }),
@@ -380,10 +489,16 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
         const resolved = path.resolve(writeTarget)
         const realParent = resolveParentRealpathSync(resolved)
         const env = envOf()
-        const isProtected =
-          realParent === undefined ||
-          classifyPath(resolved, env) === 'protected' ||
-          classifyPath(realParent, env) === 'protected'
+        let isProtected = realParent === undefined
+        if (realParent !== undefined) {
+          try {
+            isProtected =
+              classifyPath(resolved, env) === 'protected' ||
+              classifyPath(realParent, env) === 'protected'
+          } catch {
+            isProtected = true
+          }
+        }
         if (isProtected) {
           const count = recordDenial(resolved)
           appendAudit(stateDir(), { event: 'block-write', tool: toolName, target: resolved, detail: 'protected boot path' })
@@ -402,27 +517,65 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
       const spec = normaliseDeleteTargets(args)
       if (spec.kind === 'error') return next()
 
-      let targetPaths: string[] = []
-      let isPattern = false
-      if (spec.kind === 'single') {
-        targetPaths = [path.resolve(spec.path)]
-      } else if (spec.kind === 'many') {
-        targetPaths = spec.paths.map((p) => path.resolve(p))
-      } else {
-        isPattern = true
-        const matched = resolveMatchedTargets(args)
-        if ('error' in matched) return next()
-        targetPaths = matched.paths.map((p) => path.resolve(p))
-      }
-
       const env = envOf()
       const currentStateDir = stateDir()
       const fileLimit = confirmFileCount()
       const byteLimit = confirmBytes()
       const needsStats = fileLimit > 0 || byteLimit > 0
 
-      const snapshots: DeleteTargetSnapshot[] = []
+      let targetPaths: string[] = []
+      let isPattern = false
+      let patternRootPath: string | undefined
+      let patternRootExisted: boolean | undefined
+      let patternRootSnapshot: DeleteTargetSnapshot | undefined
+      let patternMatch: string | undefined
+      let patternOlderThan: string | undefined
+      let patternExclude: string[] | undefined
+
       const gateReasons: string[] = []
+
+      if (spec.kind === 'single') {
+        targetPaths = [path.resolve(spec.path)]
+      } else if (spec.kind === 'many') {
+        targetPaths = spec.paths.map((p) => path.resolve(p))
+      } else {
+        isPattern = true
+        const rawRoot = typeof args['root'] === 'string' ? args['root'].trim() : ''
+        patternRootPath = path.resolve(rawRoot)
+        patternMatch = typeof args['match'] === 'string' ? args['match'].trim() : undefined
+        patternOlderThan = typeof args['olderThan'] === 'string' ? args['olderThan'].trim() : undefined
+        patternExclude = Array.isArray(args['exclude'])
+          ? args['exclude'].filter((x): x is string => typeof x === 'string')
+          : undefined
+
+        const rootHard = hardRefusal(patternRootPath, currentStateDir)
+        if (rootHard !== undefined) {
+          const count = recordDenial(patternRootPath)
+          appendAudit(currentStateDir, { event: 'deny', tool: toolName, target: patternRootPath, detail: rootHard })
+          return {
+            kind: 'deny',
+            reason: `${rootHard}${appliesStop(patternRootPath) ? stopClause(count) : ''}`,
+          }
+        }
+
+        const rootStat = lstatSync(patternRootPath, { throwIfNoEntry: false })
+        patternRootExisted = rootStat !== undefined
+        if (rootStat !== undefined) {
+          const rootDesc = describeTarget(patternRootPath, { stats: false })
+          patternRootSnapshot = captureTargetSnapshot(patternRootPath, rootDesc)
+        }
+
+        gateReasons.push(
+          `pattern delete under ${patternRootPath}${patternMatch ? ` (match: ${patternMatch})` : ''}`,
+        )
+
+        const matched = resolveMatchedTargets(args)
+        if (!('error' in matched)) {
+          targetPaths = matched.paths.map((p) => path.resolve(p))
+        }
+      }
+
+      const snapshots: DeleteTargetSnapshot[] = []
       const quotas: Array<{ target: string; quota: QuotaAssessment }> = []
       const measure = createSharedMeasure()
       let totalFiles = 0
@@ -440,17 +593,19 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
           }
         }
         const st = lstatSync(target, { throwIfNoEntry: false })
-        if (st === undefined) continue
+        if (st === undefined) {
+          const cls = classifyPath(target, env)
+          if (cls === 'protected' || cls === 'confirm') {
+            const reason =
+              cls === 'protected'
+                ? `protected path (${target})`
+                : `path outside workspace (${target})`
+            if (!gateReasons.includes(reason)) gateReasons.push(reason)
+          }
+          continue
+        }
         const desc: TargetDescription = describeTarget(target, needsStats ? {} : { stats: false })
         const itemGate = decideGate(target, desc, { env, confirmFileCount: fileLimit, confirmBytes: byteLimit })
-        if (itemGate.classification === 'protected') {
-          const count = recordDenial(target)
-          appendAudit(currentStateDir, { event: 'deny', tool: toolName, target, detail: 'protected path' })
-          return {
-            kind: 'deny',
-            reason: `Refusing to delete protected path: ${target}${appliesStop(target) ? stopClause(count) : ''}`,
-          }
-        }
         totalFiles += desc.fileCount
         totalBytes += desc.bytes
         if (desc.truncated || desc.statsIncomplete === true) anyTruncated = true
@@ -460,7 +615,8 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
 
         if (itemGate.needsApproval) {
           for (const r of itemGate.reasons) {
-            if (!gateReasons.includes(r)) gateReasons.push(r)
+            const labeled = r.includes(target) ? r : `${r} (${target})`
+            if (!gateReasons.includes(labeled)) gateReasons.push(labeled)
           }
         }
         quotas.push({
@@ -490,20 +646,52 @@ export function apply(ctx: PluginContext, config: SafeDeleteConfig = {}): void {
         confirmFileCount: fileLimit,
         confirmBytes: byteLimit,
         targets: snapshots,
-        ...(isPattern ? { pattern: true } : {}),
+        ...(isPattern
+          ? {
+              pattern: true,
+              ...(patternRootPath === undefined ? {} : { rootPath: patternRootPath }),
+              ...(patternRootExisted === undefined ? {} : { rootExisted: patternRootExisted }),
+              ...(patternRootSnapshot === undefined ? {} : { root: patternRootSnapshot }),
+              ...(patternMatch === undefined ? {} : { match: patternMatch }),
+              ...(patternOlderThan === undefined ? {} : { olderThan: patternOlderThan }),
+              ...(patternExclude === undefined ? {} : { exclude: [...patternExclude] }),
+            }
+          : {}),
         gateApproved: gateReasons.length > 0,
         recycleRiskApproved: risk.hasRecycleRisk,
       })
 
       if (risk.needsApproval) {
+        if (policy === 'never') {
+          if (risk.hasRecycleRisk || isPattern) {
+            appendAudit(currentStateDir, { event: 'deny', tool: toolName, detail: risk.reasons.join('; ') })
+            return {
+              kind: 'deny',
+              reason: `Refused under never approval policy (recoverability cannot be guaranteed without confirmation): ${risk.reasons.join('; ')}`,
+            }
+          }
+          return next()
+        }
+        const summaryTarget =
+          isPattern && patternRootPath !== undefined
+            ? patternRootPath
+            : targetPaths.length === 1
+              ? targetPaths[0]
+              : `${targetPaths.length} item(s)`
         appendAudit(currentStateDir, { event: 'ask', tool: toolName, detail: risk.reasons.join('; ') })
         return {
           kind: 'ask',
-          reason: `Confirm moving ${targetPaths.length} item(s) to system recycle bin:\n${risk.reasons.map((r) => `- ${r}`).join('\n')}`,
+          reason: `Confirm moving ${summaryTarget} to the system recycle bin (recoverable from OS Recycle Bin / Trash):\n${risk.reasons.map((r) => `- ${r}`).join('\n')}`,
         }
       }
     }
 
     return next()
   })
+  } catch (error) {
+    logger?.warn?.(
+      `[dsh-safe-delete] failed to register pre-execute hook: ${error instanceof Error ? error.message : String(error)}`,
+      error,
+    )
+  }
 }

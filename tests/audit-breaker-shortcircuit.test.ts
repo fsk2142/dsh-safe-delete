@@ -75,7 +75,6 @@ describe.runIf(process.platform === 'win32')('熔断短路必须说清原因，�
     const tool = createTools({
       stateDir,
       env: { home: dir, workdir: dir, dshHome: dir, safeZoneDir: stateDir },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       destination: 'recycle-bin',

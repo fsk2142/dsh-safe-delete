@@ -51,35 +51,10 @@ export interface DeleteRequest {
 export interface DeleteContext {
   stateDir: string
   env: ClassifyEnv
-  retentionDays?: number
   /** 单次删除的条目数阈值；`0` 表示关闭。 */
   confirmFileCount: number
   /** 单次删除的字节数阈值；`0` 表示关闭。 */
   confirmBytes: number
-  /*
-   * 注意：这里曾经有 `safeZoneCapBytes`（安全区容量上限）与
-   * `readSafeZoneUsageBytes`（读取当前占用），用于"删除前预告会不会撑爆安全区"。
-   *
-   * 容量层移除后，**没有调用方再传这两个字段**，超容量判定永远休眠。
-   * 留着它们是死代码，还会让人以为插件仍在管理容量。已删除。
-   */
-
-  /**
-   * 跨卷时是否允许「复制 + 删源」。
-   *
-   * 必须从配置透传到 `moveToSafeZone`：不透传的话，用户在配置里打开这个开关
-   * 毫无效果，跨卷删除永远以 different volumes 拒绝 —— 一个只在文档里存在的开关。
-   */
-  crossVolumeCopy?: boolean
-  /**
-   * 删除去向。
-   *
-   * - `safe-zone`（默认）：移入安全区，保留期内可用 `safe_zone_restore` 取回；
-   * - `recycle-bin`：直接交给系统回收站，保留原始路径，不做全树统计。
-   *
-   * 缺省按 `safe-zone` 处理（旧调用方不受影响）。
-   */
-  destination?: DeleteDestination
   /**
    * 目录下界不足以判定时的补救：做一次有界早退枚举（2026-11-08）。
    *
@@ -108,7 +83,6 @@ export interface DeleteContext {
   requestApproval: (reason: string) => Promise<ApprovalOutcome>
   /** 当前时间（测试可注入）。 */
   now: () => number
-  /** 移入安全区之后的清理钩子（可选）。 */
   /**
    * `pre-execute` 为本次调用留下的审批快照。
    *
@@ -139,22 +113,6 @@ export interface GateDecision {
   needsApproval: boolean
   /** 触发确认的理由（人话）。 */
   reasons: string[]
-}
-
-/** 删除去向。 */
-export type DeleteDestination = 'safe-zone' | 'recycle-bin'
-
-/**
- * 把配置里的原始值净化为合法去向。
- *
- * 旧配置、手改配置、拼错的字符串都会落到 `undefined` —— 一律按安全区处理，
- * 因为那是「删除可反悔」的那一条路。
- *
- * @param raw 配置里的原始值。
- * @returns 合法去向。
- */
-export function normalizeDestination(raw: unknown): DeleteDestination {
-  return raw === 'recycle-bin' ? 'recycle-bin' : 'safe-zone'
 }
 
 /** 把一个目标的当前身份与规模固化为审批快照。 */
@@ -380,7 +338,7 @@ export async function deletePath(request: DeleteRequest, ctx: DeleteContext): Pr
    * 回收站模式跳过目录的全树统计（`stats: false`）：那是删除路径上唯一
    * 与文件数成正比的成本，而该模式不做按大小的确认，也不需要那两个数字。
    */
-  const needsStats = request.preview === true || ctx.confirmFileCount > 0 || ctx.confirmBytes > 0
+  const needsStats = ctx.confirmFileCount > 0 || ctx.confirmBytes > 0
   const description = describeTarget(target, needsStats ? {} : { stats: false })
   const gate = decideGate(target, description, ctx)
 
@@ -397,7 +355,7 @@ export async function deletePath(request: DeleteRequest, ctx: DeleteContext): Pr
 
   const risks: string[] = []
   if (gate.needsApproval || risks.length > 0) {
-    const base = describeApprovalRequest(target, description, gate, ctx.retentionDays ?? 0)
+    const base = describeApprovalRequest(target, description, gate)
     const outcome = await approveGate(ctx, base)
     if (outcome !== 'allowed-once') {
       return { ok: false, target, error: approvalFailureText(outcome, target, ctx.executionSnapshot !== undefined) }
@@ -491,7 +449,6 @@ export function describeApprovalRequest(
   target: string,
   description: TargetDescription,
   gate: GateDecision,
-  _retentionDays?: number,
 ): string {
   const size = description.isDirectory
     ? `Directory, ${description.fileCount} entries, ${description.bytes} bytes`
@@ -649,8 +606,6 @@ function sizeText(d: TargetDescription): string {
 /** 把预览结论拼成人看的文本。 */
 export function describePreview(
   result: Extract<DeleteResult, { kind: 'preview' }>,
-  retentionDays?: number,
-  destination: DeleteDestination = 'safe-zone',
 ): string {
   const d = result.description
   const top =
@@ -662,13 +617,7 @@ export function describePreview(
     `${d.isDirectory ? 'directory' : 'file'}: ${sizeText(d)}${top}\n\n` +
     `classification: ${result.gate.classification}` +
     (result.gate.needsApproval ? ` — will need your approval (${result.gate.reasons.join('; ')})` : ' — moves without asking') +
-    /*
-     * 括号是必须的：`+` 比 `?:` 结合得更紧。不加括号时整个前半段会被当成
-     * 条件表达式的一部分，返回的就只剩末行。
-     */
-    (destination === 'recycle-bin'
-      ? '\nwill go into the system recycle bin — restore from there; the safe zone will not track it'
-      : `\nretention: ${retentionDays} days`)
+    '\nwill go into the system recycle bin — restore from your OS Recycle Bin / Trash'
   )
 }
 
@@ -693,8 +642,7 @@ export function describeRecycled(
   return (
     `moved to the system recycle bin: ${result.target}\n` +
     `  ${d.isDirectory ? 'directory' : 'file'}: ${sizeText(d)}${top}\n` +
-    `  Restore it from the recycle bin itself — this deletion is not tracked in the safe zone, ` +
-    `so safe_zone_restore cannot bring it back.`
+    `  Restore it from your OS Recycle Bin / Trash.`
   )
 }
 

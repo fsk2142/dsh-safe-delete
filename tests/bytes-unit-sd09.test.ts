@@ -240,12 +240,17 @@ describe('SD-09: the size threshold keeps its unit when saved', () => {
 
     await changeValue(act, input, '0')
 
+    /*
+     * v3.0.0 的保存按钮只在 dirty 时渲染。原本就是 0、又改成 0 时不会 dirty，
+     * 于是**没有按钮可点**本身就是正确结果 —— 这种情况直接断言没写入即可。
+     */
     const save = container.querySelector('button') as HTMLButtonElement | null
-    if (save === null) throw new Error('no save button')
-    await act(async () => {
-      save.click()
-      await new Promise((r) => setTimeout(r, 50))
-    })
+    if (save !== null) {
+      await act(async () => {
+        save.click()
+        await new Promise((r) => setTimeout(r, 50))
+      })
+    }
 
     const setOp = calls.flatMap((c) => c.ops).find((o) => o.path[0] === 'confirmBytes')
     // 0 可能不产生 set（未改动），也可能写 0 —— 两种都可接受，但绝不能是非零。

@@ -35,7 +35,6 @@ describe('safe_delete: pattern form', () => {
         approvals += 1
         return 'allowed-once'
       },
-      retentionDays: 1,
       confirmFileCount: 0,
       confirmBytes: 0,
       /*

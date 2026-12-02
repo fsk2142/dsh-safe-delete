@@ -5,10 +5,7 @@ import { SETTING_GUIDES, formatSetting, guideOf, parseSetting } from '../src/set
 
 function deps(over: Partial<CommandDeps> = {}): CommandDeps {
   return {
-    delete: async () => ({ ok: true, text: 'moved to the safe zone' }),
-    listSafeZone: async () => [],
-    restore: async (id) => ({ ok: true, restoredTo: `C:\\restored-${id}` }),
-    clean: async () => ({ removed: [], freedBytes: 0 }),
+    delete: async () => ({ ok: true, text: 'moved to the system recycle bin' }),
     readConfig: async () => ({}),
     writeConfig: async () => ({ ok: true }),
     status: async () => 'status ok',
@@ -61,19 +58,8 @@ describe('parsing values with units', () => {
     expect(parseSetting(guide, '20XB').ok).toBe(false)
   })
 
-  it('accepts days for the retention window', () => {
-    // 定时清理间隔字段已移除，改为验证保留期（这是仍然存在的时长型配置）。
-    const guide = guideOf('retentionDays')!
-    expect(parseSetting(guide, '2d')).toEqual({ ok: true, value: 2 })
-    expect(parseSetting(guide, '1d')).toEqual({ ok: true, value: 1 })
-    expect(parseSetting(guide, '0d').ok, '至少 1 天').toBe(false)
-    expect(parseSetting(guide, '365d'), '上限本身应接受').toEqual({ ok: true, value: 365 })
-    expect(parseSetting(guide, '366d').ok, '超过 365 天应拒绝').toBe(false)
-    expect(parseSetting(guide, '1000d').ok, '明显超限应拒绝').toBe(false)
-  })
-
   it('accepts booleans in several spellings', () => {
-    const guide = guideOf('autoPrune')!
+    const guide = guideOf('blockShellDeletes')!
     expect(parseSetting(guide, 'on')).toEqual({ ok: true, value: true })
     expect(parseSetting(guide, 'off')).toEqual({ ok: true, value: false })
     expect(parseSetting(guide, '开')).toEqual({ ok: true, value: true })
@@ -89,9 +75,8 @@ describe('parsing values with units', () => {
 describe('formatSetting', () => {
   it('renders human units', () => {
     expect(formatSetting(guideOf('confirmBytes')!, 20 * 1024 ** 3)).toBe('20 GB')
-    expect(formatSetting(guideOf('retentionDays')!, 1)).toBe('1 天')
-    expect(formatSetting(guideOf('retentionDays')!, 7)).toBe('7 天')
-    expect(formatSetting(guideOf('autoPrune')!, true)).toBe('on')
+    expect(formatSetting(guideOf('blockShellDeletes')!, true)).toBe('on')
+    expect(formatSetting(guideOf('blockProtectedWrites')!, false)).toBe('off')
   })
 
   it('explains the zero threshold instead of printing a bare 0', () => {
@@ -107,21 +92,17 @@ describe('runCommand', () => {
     expect(reply.text).toMatch(/config/)
   })
 
-  it('states the real retention window in help, not a stale one', async () => {
+  it('describes the recycle bin without stale retention wording', async () => {
     /*
-     * 帮助文本曾经写着「7 天内可取回」，而默认保留期早就是 1 天。
+     * v3 起删除直接进系统回收站，没有保留期概念。
      *
-     * 这种过期的危害不是「文案不美观」：用户会据此判断「我还有 7 天」，
-     * 实际只有 1 天。文案里的数字必须与 `config.ts` 的默认值一致。
-     *
-     * 同时钉住 `clean` 的语义：它是「立即清空、不看保留期」，
-     * 而不是曾经的「清理过期与超容量部分」（容量层已在 v0.3.0 移除）。
+     * 这类过期的危害不是「文案不美观」：用户会以为插件还替他保管几天，
+     * 实际只有操作系统回收站这一个层。
      */
     const reply = await runCommand('', deps())
-    expect(reply.text, '保留期应为默认的 1 天').toContain('1 天')
-    expect(reply.text, '不该再出现 7 天的旧说法').not.toContain('7 天')
-    expect(reply.text, 'clean 的描述不应再提容量').not.toContain('超容量')
-    expect(reply.text, 'clean 应立即清空').toContain('立即清空')
+    expect(reply.text, '应说明进入系统回收站').toContain('回收站')
+    expect(reply.text, '不该再声称插件内保留 N 天').not.toMatch(/保留期|天内可取回/)
+    expect(reply.text, '不该再提 clean 子命令').not.toContain('立即清空')
   })
 
   it('deletes a path', async () => {
@@ -196,77 +177,5 @@ describe('runCommand', () => {
     }))
     expect(reply.kind).toBe('error')
     expect(reply.text).toContain('宿主拒绝')
-  })
-
-  it('cleans the safe zone and reports a dry run separately', async () => {
-    const reply = await runCommand('clean --dry-run', deps({
-      clean: async (dryRun) => ({ removed: dryRun ? ['C:\\a'] : [], freedBytes: 10 }),
-    }))
-    expect(reply.kind).toBe('success')
-    expect(reply.text).toMatch(/dry run/)
-  })
-
-  it('reports an empty clean as such', async () => {
-    const reply = await runCommand('clean', deps())
-    expect(reply.text).toMatch(/没有需要清理/)
-  })
-
-  it('surfaces entries the recycle bin refused', async () => {
-    // 被跳过 ≠ 清理完成。用户必须知道有条目还在安全区、磁盘没释放。
-    const reply = await runCommand('clean', deps({
-      clean: async () => ({
-        removed: ['C:\\a (id1)'],
-        freedBytes: 10,
-        failures: ['C:\\b (id2): recycle bin unavailable'],
-      }),
-    }))
-    expect(reply.kind).toBe('error')
-    expect(reply.text).toContain('未能移入回收站')
-    expect(reply.text).toContain('留在安全区')
-    expect(reply.text).toContain('recycle bin unavailable')
-  })
-
-  it('says the recycle bin is reversible after a clean', async () => {
-    const reply = await runCommand('clean', deps({
-      clean: async () => ({ removed: ['C:\\a (id1)'], freedBytes: 10, failures: [] }),
-    }))
-    expect(reply.kind).toBe('success')
-    expect(reply.text).toContain('已移入回收站')
-    expect(reply.text).toMatch(/清空之前都能还原/)
-  })
-
-  it('lists safe-zone entries with their ids', async () => {
-    const reply = await runCommand('list', deps({
-      listSafeZone: async () => [{ id: 'abc', originalPath: 'C:\\x', expiresAt: Date.now() }],
-    }))
-    expect(reply.text).toContain('abc')
-    expect(reply.text).toContain('C:\\x')
-  })
-
-  it('restores an entry by id', async () => {
-    let captured = ''
-    const reply = await runCommand('restore abc123', deps({
-      restore: async (id) => {
-        captured = id
-        return { ok: true, restoredTo: 'C:\\back\\here' }
-      },
-    }))
-    expect(reply.kind).toBe('success')
-    expect(captured).toBe('abc123')
-    expect(reply.text).toContain('C:\\back\\here')
-  })
-
-  it('asks for an id when restore has none', async () => {
-    const reply = await runCommand('restore', deps())
-    expect(reply.kind).toBe('error')
-    expect(reply.text).toContain('/safe-delete list')
-  })
-
-  it('surfaces a restore failure', async () => {
-    const reply = await runCommand('restore nope', deps({
-      restore: async () => ({ ok: false, error: 'unknown safe-zone id: nope' }),
-    }))
-    expect(reply.kind).toBe('error')
-    expect(reply.text).toContain('unknown')
   })
 })

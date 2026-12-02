@@ -1,4 +1,31 @@
-import { i as Recycler, n as QuotaAssessment, r as RecycleManyOutcome, t as PermanentDeleteRisk } from "./chunks/recycle.js";
+import { n as PermanentDeleteRisk, t as QuotaAssessment } from "./chunks/quota.js";
+//#region src/recycle/platform.d.ts
+type RecycleOutcome = {
+  ok: true;
+} | {
+  ok: false;
+  reason: string;
+  unsupported?: boolean;
+};
+type RecycleManyOutcome = {
+  ok: true;
+  recycled: number;
+  failed?: string[];
+  failedPaths?: string[];
+  succeededPaths?: string[];
+} | {
+  ok: false;
+  reason: string;
+  recycled: number;
+  unsupported?: boolean;
+  notAttempted?: boolean;
+  skippedByBreaker?: boolean;
+  succeededPaths?: string[];
+  failedPaths?: string[];
+  failed?: string[];
+};
+type Recycler = (absPath: string) => RecycleOutcome;
+//#endregion
 //#region src/types.d.ts
 type BoundedMeasure = {
   kind: 'exact';
@@ -25,17 +52,17 @@ interface DeleteTargetSnapshot {
   statsChecked?: boolean;
 }
 interface DeleteExecutionSnapshot {
-  destination?: 'recycle-bin' | 'safe-zone';
-  retentionDays?: number;
-  crossVolumeCopy?: boolean;
   confirmFileCount: number;
   confirmBytes: number;
   targets: DeleteTargetSnapshot[];
   pattern?: boolean;
+  rootPath?: string;
+  rootExisted?: boolean;
   root?: DeleteTargetSnapshot;
   match?: string;
   olderThan?: string;
   exclude?: readonly string[];
+  consumed?: boolean;
   gateApproved: boolean;
   recycleRiskApproved: boolean;
 }
@@ -55,45 +82,57 @@ type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 //#endregion
 //#region src/tools.d.ts
 export interface ToolResult {
-  content: string;
-  isError?: boolean;
+  ok: boolean;
+  text: string;
+  error?: string;
 }
 export interface JsonSchemaProperty {
-  type: 'string' | 'number' | 'boolean' | 'array';
-  description: string;
+  type: string;
+  description?: string;
+  enum?: string[];
   items?: {
-    type: 'string';
+    type: string;
+    description?: string;
   };
-  default?: unknown;
 }
 export interface JsonSchemaSubset {
   type: 'object';
   properties: Record<string, JsonSchemaProperty>;
-  required?: string[];
+  required: string[];
+  additionalProperties: false;
 }
 export interface ToolDefinition {
   name: string;
   description: string;
-  inputSchema: JsonSchemaSubset;
-  outputSchema: JsonSchemaSubset;
-  execute: (args: Record<string, unknown>, execution?: object) => Promise<ToolResult>;
+  parameters: JsonSchemaSubset;
+  output: {
+    schema: JsonSchemaSubset;
+    render: (args: Record<string, unknown>, value: ToolResult) => Array<{
+      type: 'text';
+      text: string;
+    }>;
+  };
+  execute(args: Record<string, unknown>, context?: unknown): Promise<ToolResult>;
 }
 export interface ToolDeps {
   stateDir: string | (() => string);
   env: ClassifyEnv | (() => ClassifyEnv);
-  confirmFileCount: number | (() => number);
-  confirmBytes: number | (() => number);
   requestApproval: (reason: string) => Promise<ApprovalOutcome>;
-  now?: () => number;
-  recycle?: Recycler;
-  recycleMany?: (paths: readonly string[]) => Promise<RecycleManyOutcome> | RecycleManyOutcome;
-  permanentDeleteRisk?: () => PermanentDeleteRisk;
+  confirmFileCount?: number | (() => number);
+  confirmBytes?: number | (() => number);
+  retentionDays?: number | (() => number);
+  autoPrune?: boolean | (() => boolean);
+  crossVolumeCopy?: boolean | (() => boolean);
+  recycler?: Recycler;
+  recyclerMany?: (absPaths: readonly string[]) => RecycleManyOutcome | Promise<RecycleManyOutcome>;
+  permanentDeleteRisk?: PermanentDeleteRisk | (() => PermanentDeleteRisk);
   assessQuota?: (sizeBytes: number, options: {
     sizeIsLowerBound?: boolean;
     measureBounded?: (limitBytes: number) => BoundedMeasure;
   }) => QuotaAssessment;
   makeMeasureBounded?: () => (target: string, limitBytes: number) => BoundedMeasure;
-  getExecutionSnapshot?: (execution: object | undefined) => DeleteExecutionSnapshot | undefined;
+  now?: () => number;
+  executionSnapshot?: (context: unknown) => DeleteExecutionSnapshot | undefined;
 }
 export declare function normaliseDeleteTargets(args: Record<string, unknown>): {
   kind: 'single';

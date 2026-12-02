@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import type { ClassifyEnv } from '../src/classify'
 import { createTools, type ToolDeps } from '../src/tools'
 import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -11,7 +12,7 @@ function scratch() {
   return { work: join(root, 'work'), state: join(root, 'state') }
 }
 
-function deps(over: Partial<ToolDeps> = {}): ToolDeps {
+function deps(over: Partial<ToolDeps> = {}): ToolDeps & { stateDir: string; env: ClassifyEnv } {
   const { work, state } = scratch()
   mkdirSync(work, { recursive: true })
   // 测试骨架本身建在系统临时目录里，但这里的 `env` 是**逻辑上的**主目录与临时目录，
@@ -21,7 +22,6 @@ function deps(over: Partial<ToolDeps> = {}): ToolDeps {
     stateDir: state,
     env: { home: join(work, 'home'), workdir: work, tmpdir: join(work, 'tmp') },
     requestApproval: async () => 'allowed-once',
-    retentionDays: 7,
     // v3 直接调用系统回收站；替身只记录并真的移除文件，不碰本机回收站。
     recyclerMany: (paths) => {
       for (const p of paths) {
@@ -32,7 +32,7 @@ function deps(over: Partial<ToolDeps> = {}): ToolDeps {
     },
     permanentDeleteRisk: { status: 'safe', risky: false },
     ...over,
-  }
+  } as ToolDeps & { stateDir: string; env: ClassifyEnv }
 }
 
 function toolOf(list: ReturnType<typeof createTools>, name: string) {

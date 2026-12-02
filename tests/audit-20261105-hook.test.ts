@@ -45,27 +45,22 @@ vi.mock('../src/recycle', async () => {
 const { apply } = await import('../src/index')
 const { makeFakeCtx } = await import('./support/fake-ctx')
 
-function setup(options: {
-  policy: 'ask' | 'never'
-  destination: 'safe-zone' | 'recycle-bin'
-}) {
-  const ctx = makeFakeCtx({ approvalPolicy: options.policy })
+
+function setup(policy: 'ask' | 'never') {
+  const ctx = makeFakeCtx({ approvalPolicy: policy })
   apply(ctx as never, {
     homeDir: 'C:/integration-home',
     stateDir: process.platform === 'win32' ? 'C:/integration-home/state' : '/tmp/dsd-integration-state',
-    autoPrune: false,
-    deleteDestination: options.destination,
   })
   return ctx
 }
 
-describe('A01: pattern delete under never + recycle-bin must not reach the stub approval', () => {
+const PATTERN = { name: 'safe_delete', arguments: { root: 'C:/integration-work', match: '**/*' } }
+
+describe('A01: pattern delete under never must not reach the stub approval', () => {
   it('denies instead of passing through', async () => {
-    const ctx = setup({ policy: 'never', destination: 'recycle-bin' })
-    const verdict = await ctx.preExecute({
-      name: 'safe_delete',
-      arguments: { root: 'C:/integration-work', match: '**/*' },
-    })
+    const ctx = setup('never')
+    const verdict = await ctx.preExecute(PATTERN)
 
     expect(
       verdict.kind,
@@ -73,31 +68,21 @@ describe('A01: pattern delete under never + recycle-bin must not reach the stub 
     ).toBe('deny')
     expect(verdict.reason ?? '').toMatch(/never/i)
     // 必须给出可执行的出路，否则用户只会反复重试。
-    expect(verdict.reason ?? '').toMatch(/ask|paths|safe.zone/i)
-  })
-
-  it('keeps the recoverable combination working (never + safe-zone)', async () => {
-    const ctx = setup({ policy: 'never', destination: 'safe-zone' })
-    const verdict = await ctx.preExecute({
-      name: 'safe_delete',
-      arguments: { root: 'C:/integration-work', match: '**/*' },
-    })
-    expect(verdict.kind, '安全区模式下条目仍可恢复，没有理由拒绝').toBe('allow')
+    expect(verdict.reason ?? '').toMatch(/ask|paths|confirmation|recoverab/i)
   })
 
   it('still asks (does not deny) under the ask policy', async () => {
-    const ctx = setup({ policy: 'ask', destination: 'recycle-bin' })
-    const verdict = await ctx.preExecute({
-      name: 'safe_delete',
-      arguments: { root: 'C:/integration-work', match: '**/*' },
-    })
+    const ctx = setup('ask')
+    const verdict = await ctx.preExecute(PATTERN)
     expect(verdict.kind).toBe('ask')
   })
 
-  it('does not over-block an explicit path list under never + recycle-bin', async () => {
-    // `paths` 形态可以预先 stat 出每个目标的大小，风险是**可预判**的，
-    // 所以它不该被这条规则牵连 —— 否则一次正常的显式删除会被永久拒绝。
-    const ctx = setup({ policy: 'never', destination: 'recycle-bin' })
+  it('does not over-block an explicit path list under never', async () => {
+    /*
+     * `paths` 形态可以预先 stat 出每个目标的大小，风险是**可预判**的，
+     * 所以它不该被 pattern 规则牵连 —— 否则一次正常的显式删除会被永久拒绝。
+     */
+    const ctx = setup('never')
     const verdict = await ctx.preExecute({
       name: 'safe_delete',
       arguments: { paths: ['C:/integration-work/a.tmp'] },
@@ -108,7 +93,7 @@ describe('A01: pattern delete under never + recycle-bin must not reach the stub 
 
 describe('A04: a parser failure must not be fail-open', () => {
   it('asks under the ask policy instead of silently continuing', async () => {
-    const ctx = setup({ policy: 'ask', destination: 'safe-zone' })
+    const ctx = setup('ask')
     const verdict = await ctx.preExecute({
       name: 'bash',
       arguments: { command: 'rm -rf /tmp/x; __EXPLODE__' },
@@ -119,7 +104,7 @@ describe('A04: a parser failure must not be fail-open', () => {
   it('denies under the never policy', async () => {
     // `never` 下返回 ask 会被宿主直接驳回，卡片根本不出现；省略这一步
     // 会让用户看到一次没有理由的「工具被拒绝」。
-    const ctx = setup({ policy: 'never', destination: 'safe-zone' })
+    const ctx = setup('never')
     const verdict = await ctx.preExecute({
       name: 'bash',
       arguments: { command: '__EXPLODE__' },

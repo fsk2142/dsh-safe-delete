@@ -28,7 +28,6 @@ import {
   verifyExecutionTarget,
   type ApprovalOutcome,
   type DeleteContext,
-  type DeleteDestination,
 } from './delete-core'
 import { createSharedMeasure, describeTarget } from './describe'
 import { matchInTree, parseDuration } from './match'
@@ -97,7 +96,6 @@ export interface ToolDeps {
   /** @deprecated v3.0.0 已移除安全区。 */
   crossVolumeCopy?: boolean | (() => boolean)
   /** @deprecated v3.0.0 统一走系统回收站。 */
-  destination?: DeleteDestination | (() => DeleteDestination)
   recycler?: Recycler
   recyclerMany?: (absPaths: readonly string[]) => RecycleManyOutcome | Promise<RecycleManyOutcome>
   permanentDeleteRisk?: PermanentDeleteRisk | (() => PermanentDeleteRisk)
@@ -202,13 +200,18 @@ export function normaliseDeleteTargets(
   const hasPath = typeof args['path'] === 'string' && args['path'].trim() !== ''
   const hasPaths = Array.isArray(args['paths'])
   const hasRoot = typeof args['root'] === 'string' && args['root'].trim() !== ''
+  const hasPatternOpt =
+    args['match'] !== undefined || args['olderThan'] !== undefined || args['exclude'] !== undefined
 
   const modes = [hasPath, hasPaths, hasRoot].filter(Boolean).length
   if (modes === 0) {
+    if (hasPatternOpt) {
+      return { kind: 'error', message: 'Pattern options (`match`/`olderThan`/`exclude`) need `root`.' }
+    }
     return { kind: 'error', message: 'Provide one of: `path`, `paths`, or `root` (+ optional `match`/`olderThan`/`exclude`).' }
   }
   if (modes > 1) {
-    return { kind: 'error', message: 'Provide only one target mode: `path`, `paths`, or `root`.' }
+    return { kind: 'error', message: '`root` / pattern mode cannot be combined with `path` or `paths`.' }
   }
   if (hasPath) return { kind: 'single', path: (args['path'] as string).trim() }
   if (hasRoot) return { kind: 'match' }
@@ -242,13 +245,16 @@ export function resolveMatchedTargets(
   const olderThanRaw = typeof args['olderThan'] === 'string' ? args['olderThan'].trim() : undefined
   const olderThanMs = olderThanRaw === undefined || olderThanRaw === '' ? undefined : parseDuration(olderThanRaw)
   if (olderThanRaw !== undefined && olderThanRaw !== '' && olderThanMs === undefined) {
-    return { error: `Invalid olderThan duration "${olderThanRaw}" (examples: "30m", "6h", "7d").` }
+    return { error: `cannot parse olderThan duration "${olderThanRaw}" (examples: "30m", "6h", "7d").` }
   }
   const excludeRaw = args['exclude']
   let exclude: string[] | undefined
   if (excludeRaw !== undefined) {
-    if (!Array.isArray(excludeRaw) || excludeRaw.some((x) => typeof x !== 'string')) {
-      return { error: '`exclude` must be an array of glob strings.' }
+    if (!Array.isArray(excludeRaw)) {
+      return { error: '`exclude` must be an array of non-empty glob strings.' }
+    }
+    if (excludeRaw.some((x) => typeof x !== 'string' || x.trim() === '')) {
+      return { error: '`exclude` entries must be non-empty glob strings.' }
     }
     exclude = excludeRaw as string[]
   }
@@ -273,7 +279,7 @@ async function deleteMany(
 
   const refused: string[] = []
   const valid: Array<{ target: string; classification: ReturnType<typeof classifyPath>; description: TargetDescription }> = []
-  const needsStats = preview || ctx.confirmFileCount > 0 || ctx.confirmBytes > 0
+  const needsStats = ctx.confirmFileCount > 0 || ctx.confirmBytes > 0
   let totalFiles = 0
   let totalBytes = 0
   let anyTruncated = false
@@ -291,10 +297,6 @@ async function deleteMany(
     }
     const description: TargetDescription = describeTarget(target, needsStats ? {} : { stats: false })
     const itemGate = decideGate(target, description, ctx)
-    if (itemGate.classification === 'protected') {
-      refused.push(`refusing to delete protected path: ${target}`)
-      continue
-    }
     totalFiles += description.fileCount
     totalBytes += description.bytes
     if (description.truncated || description.statsIncomplete === true) anyTruncated = true
@@ -303,7 +305,7 @@ async function deleteMany(
 
   if (preview) {
     const lines = [
-      `[preview] batch delete to system recycle bin: ${valid.length} valid, ${refused.length} refused`,
+      `PREVIEW: batch delete to system recycle bin: ${valid.length} valid, ${refused.length} refused`,
       `  total scope: ${totalFiles}${anyTruncated ? '+' : ''} entries, ${humanBytes(totalBytes)}`,
     ]
     for (const item of valid.slice(0, 20)) lines.push(`  + [${item.classification}] ${item.target}`)
@@ -327,10 +329,12 @@ async function deleteMany(
     }
   }
 
+  const hasProtectedZone = valid.some((item) => item.classification === 'protected')
   const hasConfirmZone = valid.some((item) => item.classification === 'confirm')
   const countExceeded = ctx.confirmFileCount > 0 && totalFiles > ctx.confirmFileCount
   const bytesExceeded = ctx.confirmBytes > 0 && totalBytes > ctx.confirmBytes
   const gateReasons: string[] = []
+  if (hasProtectedZone) gateReasons.push('includes protected path(s)')
   if (hasConfirmZone) gateReasons.push('includes path(s) outside workspace')
   if (countExceeded) gateReasons.push(`${totalFiles} entries exceeds confirmFileCount (${ctx.confirmFileCount})`)
   if (bytesExceeded) gateReasons.push(`${humanBytes(totalBytes)} exceeds confirmBytes (${humanBytes(ctx.confirmBytes)})`)
@@ -363,6 +367,13 @@ async function deleteMany(
       (gateReasons.length === 0 || snapshot.gateApproved) &&
       (risks.length === 0 || snapshot.recycleRiskApproved)
     if (!alreadyApproved) {
+      // 有调用级审批快照但出现了未批准的新门禁或新回收站风险：严禁调用恒放行桩，直接 fail-closed 拒绝
+      if (snapshot !== undefined) {
+        const detail = approvalFailureText('unavailable', `${valid.length} target(s)`, true)
+        const msg = `batch delete of ${valid.length} item(s) was not approved: ${detail}`
+        appendAudit(ctx.stateDir, { event: 'deny', detail: msg })
+        return { ok: false, text: msg, error: msg }
+      }
       const prompt = [
         `Move ${valid.length} item(s) to system recycle bin (${totalFiles}${anyTruncated ? '+' : ''} entries, ${humanBytes(totalBytes)})`,
         ...gateReasons.map((r) => `Gate: ${r}`),
@@ -370,7 +381,8 @@ async function deleteMany(
       ].join('\n')
       const outcome = await approveGate(ctx, prompt)
       if (outcome !== 'allowed-once') {
-        const msg = approvalFailureText(outcome, `${valid.length} target(s)`, snapshot !== undefined)
+        const detail = approvalFailureText(outcome, `${valid.length} target(s)`, false)
+        const msg = `batch delete of ${valid.length} item(s) was not approved: ${detail}`
         appendAudit(ctx.stateDir, { event: 'deny', detail: msg })
         return { ok: false, text: msg, error: msg }
       }
@@ -481,6 +493,14 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
       const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined
       const snapshot = deps.executionSnapshot?.(execution)
 
+      if (!preview && snapshot !== undefined) {
+        if (snapshot.consumed === true) {
+          const msg = 'approval snapshot was already consumed; request a fresh approval.'
+          return { ok: false, text: msg, error: msg }
+        }
+        snapshot.consumed = true
+      }
+
       if (targetSpec.kind === 'single') {
         const ctx = resolveDeleteContext(deps, snapshot)
         const result = await deletePath(
@@ -492,7 +512,7 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
           ctx,
         )
         if (!result.ok) return { ok: false, text: result.error, error: result.error }
-        if (result.kind === 'preview') return { ok: true, text: describePreview(result, 0, 'recycle-bin') }
+        if (result.kind === 'preview') return { ok: true, text: describePreview(result) }
         return { ok: true, text: describeRecycled(result) }
       }
 
@@ -500,10 +520,50 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
         return deleteMany(targetSpec.paths, preview, reason, deps, snapshot)
       }
 
+      if (!preview && snapshot?.pattern === true) {
+        const curRoot = path.resolve(typeof args['root'] === 'string' ? args['root'].trim() : '')
+        const curMatch = typeof args['match'] === 'string' ? args['match'].trim() : undefined
+        const curOlderThan = typeof args['olderThan'] === 'string' ? args['olderThan'].trim() : undefined
+        const curExclude = Array.isArray(args['exclude']) ? args['exclude'] : undefined
+        const sameExclude =
+          (snapshot.exclude === undefined && curExclude === undefined) ||
+          (snapshot.exclude !== undefined &&
+            curExclude !== undefined &&
+            snapshot.exclude.length === curExclude.length &&
+            snapshot.exclude.every((v, i) => v === curExclude[i]))
+        if (
+          snapshot.rootPath !== curRoot ||
+          snapshot.match !== curMatch ||
+          snapshot.olderThan !== curOlderThan ||
+          !sameExclude
+        ) {
+          const msg = 'pattern selector changed after approval; re-approval required.'
+          return { ok: false, text: msg, error: msg }
+        }
+        const curRootStat = lstatSync(curRoot, { throwIfNoEntry: false })
+        if (snapshot.rootExisted === false && curRootStat !== undefined) {
+          const msg = 'pattern root did not exist at approval time and changed afterwards (snapshot mismatch).'
+          return { ok: false, text: msg, error: msg }
+        }
+        if (snapshot.root !== undefined) {
+          if (
+            curRootStat === undefined ||
+            curRootStat.dev !== snapshot.root.dev ||
+            curRootStat.ino !== snapshot.root.ino ||
+            curRootStat.isSymbolicLink() !== snapshot.root.isSymbolicLink ||
+            curRootStat.isDirectory() !== snapshot.root.isDirectory
+          ) {
+            const msg = 'pattern root changed after approval (snapshot mismatch).'
+            return { ok: false, text: msg, error: msg }
+          }
+        }
+      }
+
       const matched = resolveMatchedTargets(args, deps.now?.())
       if ('error' in matched) return { ok: false, text: matched.error, error: matched.error }
       if (matched.paths.length === 0) {
-        return { ok: true, text: `No entries matched (scanned ${matched.scanned}${matched.truncated ? ', truncated' : ''}).` }
+        const msg = `no files matched (scanned ${matched.scanned}${matched.truncated ? ', truncated' : ''}).`
+        return { ok: false, text: msg, error: msg }
       }
       return deleteMany(matched.paths, preview, reason, deps, snapshot)
     },
