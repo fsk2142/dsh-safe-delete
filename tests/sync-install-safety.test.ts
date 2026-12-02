@@ -31,7 +31,8 @@ afterEach(() => {
 function writeBuild(): void {
   mkdirSync(join(source, 'lib'), { recursive: true })
   writeFileSync(join(source, 'lib', 'index.js'), 'new build\n')
-  writeFileSync(join(source, 'lib', 'tools.js'), [
+  // v3.0.0 起回收站驱动在 lib/recycle.js（tools.js 只导出工具定义）。
+  writeFileSync(join(source, 'lib', 'recycle.js'), [
     "import { rmSync } from 'node:fs'",
     'export function moveToSystemRecycleBin(path) {',
     '  rmSync(path, { recursive: true, force: true })',
@@ -127,3 +128,4 @@ console.log(JSON.stringify(mod.isUnder('C:\\\\Work\\\\Plugin\\\\Lib\\\\child.js'
     expect(JSON.parse(result.stdout)).toBe(true)
   })
 })
+

@@ -94,7 +94,12 @@ async function main() {
   const target = explicit !== undefined && explicit !== '' ? resolve(explicit) : defaultTarget(profile)
   const dstLib = join(target, 'lib')
 
-  if (!existsSync(join(SRC_LIB, 'tools.js'))) {
+  /*
+   * 预检查用 `index.js`（插件主入口）作为「构建完成」的标志。
+   * 不要换成 `recycle.js` 之类的子模块 —— 构建产物布局变过好几次，
+   * 主入口是最稳定的那个。
+   */
+  if (!existsSync(join(SRC_LIB, 'index.js'))) {
     console.error(`构建产物不存在：${SRC_LIB}\n先运行 pnpm build`)
     process.exit(1)
   }
@@ -127,9 +132,14 @@ async function main() {
     process.exit(1)
   }
 
-  // 必须在构建预检之后才加载；否则未构建的源码树先抛 ERR_MODULE_NOT_FOUND，
-  // 用户看不到上面这条可操作的提示。
-  const { moveToSystemRecycleBin } = await import(pathToFileURL(join(SRC_LIB, 'tools.js')).href)
+  /*
+   * 必须在构建预检之后才加载；否则未构建的源码树先抛 ERR_MODULE_NOT_FOUND，
+   * 用户看不到上面这条可操作的提示。
+   *
+   * v3.0.0 起回收站驱动在 `lib/recycle.js`（`tools.js` 只导出工具定义），
+   * 这里跟着指向真正的模块。
+   */
+  const { moveToSystemRecycleBin } = await import(pathToFileURL(join(SRC_LIB, 'recycle.js')).href)
 
   /** 源目录的顶层条目名：决定要复制什么、以及目标里哪些是陈旧的。 */
   const srcNames = new Set(readdirSync(SRC_LIB))
