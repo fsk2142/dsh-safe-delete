@@ -1,0 +1,147 @@
+{
+  "name": "dsh-safe-delete",
+  "version": "1.0.0",
+  "author": "fsk2142",
+  "type": "module",
+  "description": "DeepSeek Harness 安全删除保护插件（拦截裸 shell 删除、保护启动关键文件、统一移入系统回收站并支持大额删除确认）",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "safe-delete",
+    "recycle-bin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fsk2142/dsh-safe-delete.git"
+  },
+  "homepage": "https://github.com/fsk2142/dsh-safe-delete#readme",
+  "bugs": {
+    "url": "https://github.com/fsk2142/dsh-safe-delete/issues"
+  },
+  "icon": "./icon.svg",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./tools": {
+      "types": "./lib/tools.d.ts",
+      "default": "./lib/tools.js"
+    },
+    "./client": "./lib/client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "bin": {
+    "dsh-safe-delete": "bin/dsh-safe-delete.mjs"
+  },
+  "files": [
+    "lib/",
+    "bin/",
+    "cordis.patch.yml",
+    "locale/",
+    "docs/DETAIL.md",
+    "docs/REFERENCE.md",
+    "docs/BOUNDARIES.md",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.0-rc.2"
+  },
+  "dsh": {
+    "compatibility": {
+      "dsh": ">=0.2.2-rc.1 || >=0.2.2-0 || >=0.2.3-0 || >=0.2.4-0 || >=0.3.0-0 || >=1.0.0-0",
+      "dshReleases": {
+        "0.2.1-rc.2": "compatible",
+        "0.2.1-rc.3": "compatible",
+        "0.2.2-rc.1": "compatible",
+        "0.2.2-rc.2": "compatible",
+        "0.2.2-rc.3": "compatible",
+        "0.2.2-rc.4": "compatible",
+        "0.2.2-rc.5": "compatible",
+        "0.2.3-alpha.1": "compatible",
+        "0.2.3-alpha.2": "compatible",
+        "0.2.3-alpha.3": "compatible",
+        "0.2.3-alpha.4": "compatible",
+        "0.3.0-alpha.1": "compatible",
+        "0.3.0-rc.1": "compatible"
+      }
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "immediately": true
+    },
+    "icon": "./icon.svg"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "version:next": "node scripts/next-version.mjs",
+    "release": "node scripts/release.mjs",
+    "dead-code": "node scripts/find-dead-code.mjs .",
+    "sync:install": "node scripts/sync-install.mjs",
+    "clean:tmp": "node scripts/clean-tmp.mjs",
+    "check:conflict": "node scripts/check-conflict.mjs",
+    "gate": "node scripts/gate.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-api-remotes": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-client-locale": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings": ">=0.2.0-rc.2",
+    "@deepseek-ai/cordis": ">=4.0.4 <5.0.0",
+    "@deepseek-ai/schemastery": "^3.18.2",
+    "react": "^18.3.1 || ^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-api-remotes": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-locale": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-settings": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-typert-generator": "0.0.1-rc.1",
+    "@deepseek-ai/schemastery": "^3.18.5",
+    "@types/jsdom": "^30.0.0",
+    "@types/node": "^22.19.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "jsdom": "^30.1.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsdown": "^0.23.1",
+    "tsx": "4.20.6",
+    "typescript": "^6.0.3",
+    "vitest": "^5.0.4"
+  }
+}

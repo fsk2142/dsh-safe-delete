@@ -1,0 +1,50 @@
+node_modules/
+*.tsbuildinfo
+
+# 开发过程中的工作笔记：含本机调试细节，不属于产品的一部分。
+.superpowers/
+
+# 图标渲染用的临时预览产物（icon.svg 才是源文件）。
+icon-preview.html
+icon-preview.png
+icon-solo.png
+
+# 提交信息草稿、tag message 草稿、release 请求体。
+#
+# 为什么用通配而不是逐条列举：这些文件已经**混进过 6 次**提交（其中两次进了
+# 已打 tag 的发布树）。每次都是因为新起了一个名字、而 .gitignore 只列了旧名字
+# （`.commit-msg.txt` → `.msg-*` → `.msg2` → `.tagmsg*` ……）。逐条补是打补丁，
+# 一次通配才是止血。
+#
+# 第六次是 `.release130`：原来的规则写的是 `.*rel*.json` —— **只覆盖带 .json
+# 后缀的**，而这个文件没有后缀，于是 `git add -A` 把它带进了 1.3.0 的提交。
+# 教训：通配要按**前缀**写，不要顺手带上扩展名。
+#
+# 覆盖范围：仓库根下以点开头、名字里含 msg / cm / rel 的临时文件，不限扩展名。
+# 代价：今后不能再往仓库根放这类命名的正经文件 —— 它们本来就该放 docs/ 或 scripts/。
+.*msg*
+.*rel*
+.*cm*
+.commitmsg*
+
+# lib/ 是**发布产物，必须进版本库**。
+#
+# package.json 的 main / types / exports 与 cordis.patch.yml 里的 name 全部指向
+# lib/*.js —— 与 dsh-llm-account 踩过的坑相同：忽略 lib/ 会让「克隆下来直接安装」
+# 得到一个只有源码的仓库，宿主加载时文件不存在。
+#
+# 代价：每次改 src/ 都要 `pnpm build` 并把 lib/ 一起提交。验证方式：`pnpm build`
+# 后 `git status` 里 lib/ 应当是唯一的变化来源。
+
+# 一次性探针脚本与它们导出的清单。
+#
+# 为什么需要：为了测量某个东西临时写的 zz-*.ts（跑完就该删）如果忘了删，
+# 会留在工作树里被误提交。名字前缀刻意选 zz- 就是为了不撞正经脚本。
+zz-*
+.tmp-*
+
+# `pnpm gate` 的产物：SHA + 时间 + 平台 + 逐项结果。
+#
+# 它是**每次运行的证据**，不是源码；提交进去会让每个提交都带一份会过期的
+# 报告（而且报告里写着自己那次是脏工作区）。CI 应该把它归档为 artifact。
+gate-report.json

@@ -1,0 +1,191 @@
+import { JSDOM } from 'jsdom'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+interface FormSnapshot {
+  status: 'loading' | 'ready' | 'unavailable'
+  value: Record<string, unknown> | undefined
+  revision: number | undefined
+  writable: boolean
+}
+
+interface FormOp {
+  op: 'set'
+  path: readonly string[]
+  value: unknown
+}
+
+/** A faithful in-memory ConfigForm: stable snapshots, subscriptions and atomic writes. */
+function fakeForm(initial: Record<string, unknown>) {
+  let snapshot: FormSnapshot = {
+    status: 'ready', value: { ...initial }, revision: 1, writable: true,
+  }
+  const listeners = new Set<() => void>()
+  const calls: Array<{ ops: readonly FormOp[]; revision: number | undefined }> = []
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    mutate: async (ops: readonly FormOp[], expectedRevision?: number) => {
+      calls.push({ ops, revision: expectedRevision })
+      if (expectedRevision !== snapshot.revision) return false
+      const value = { ...snapshot.value }
+      for (const op of ops) value[op.path[0]!] = op.value
+      snapshot = { ...snapshot, value, revision: (snapshot.revision ?? 0) + 1 }
+      for (const listener of [...listeners]) listener()
+      return true
+    },
+  }
+  return {
+    form,
+    calls,
+    listenerCount: () => listeners.size,
+    publish: (value: Record<string, unknown>) => {
+      snapshot = { ...snapshot, value: { ...value }, revision: (snapshot.revision ?? 0) + 1 }
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
+function setupDom() {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    pretendToBeVisual: true,
+  })
+  const globals = globalThis as Record<string, unknown>
+  Object.assign(globals, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    MouseEvent: dom.window.MouseEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  return {
+    dom,
+    cleanup: () => {
+      dom.window.close()
+      for (const key of ['window', 'document', 'HTMLElement', 'Node', 'Event', 'MouseEvent']) {
+        delete globals[key]
+      }
+    },
+  }
+}
+
+async function changeValue(
+  act: (cb: () => Promise<void>) => Promise<void>,
+  el: HTMLInputElement,
+  value: string,
+) {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set
+    setter?.call(el, value)
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+}
+
+describe('SafeZoneSettings shared ConfigForm', () => {
+  let environment: ReturnType<typeof setupDom> | undefined
+
+  beforeEach(() => { environment = setupDom() })
+  afterEach(() => {
+    environment?.cleanup()
+    environment = undefined
+  })
+
+  it('follows external snapshots without remounting and keeps the user draft', async () => {
+    const React = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { act } = await import('react')
+    const { SafeZoneSettings } = await import('../src/client/index')
+    const source = fakeForm({ confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 })
+    let describeCalls = 0
+    const remote = { describe: async () => { describeCalls += 1; throw new Error('must use ConfigForm') } }
+
+    const root = createRoot(document.getElementById('root')!)
+    try {
+      await act(async () => {
+        root.render(React.createElement(SafeZoneSettings as never, {
+          dependencies: { form: source.form as never, remote: remote as never },
+        }))
+      })
+      // v3 只剩两个字段：用 confirmFileCount 验证草稿保留，confirmBytes 验证跟随快照。
+      const count = document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')!
+      const bytes = document.querySelector<HTMLInputElement>('#dsd-confirmBytes')!
+      expect(count.value).toBe('5000')
+      expect(source.listenerCount()).toBe(1)
+
+      await changeValue(act, count, '9')
+      await act(async () => {
+        source.publish({ confirmFileCount: 7000, confirmBytes: 3 * 1024 ** 3 })
+      })
+
+      expect(count.value, 'external refresh must not erase the draft').toBe('9')
+      expect(bytes.value, 'untouched fields must follow the shared snapshot').toBe('3')
+      expect(describeCalls, 'the shared ConfigForm owns reads').toBe(0)
+
+      const save = [...document.querySelectorAll('button')].find((button) => button.textContent === '保存')!
+      await act(async () => { save.click() })
+      expect(source.calls).toHaveLength(1)
+      const ops = source.calls[0]!.ops
+      expect(ops.find((op) => op.path[0] === 'confirmFileCount')?.value).toBe(9)
+      expect(ops.find((op) => op.path[0] === 'confirmBytes')?.value).toBe(3 * 1024 ** 3)
+      expect(count.value, 'a confirmed save clears its submitted draft').toBe('9')
+    } finally {
+      await act(async () => { root.unmount() })
+
+    }
+    expect(source.listenerCount(), 'unmount releases the snapshot subscription').toBe(0)
+  })
+
+  it('keeps edits made while a ConfigForm write is in flight', async () => {
+    const React = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { act } = await import('react')
+    const { SafeZoneSettings } = await import('../src/client/index')
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let snapshot: FormSnapshot = {
+      status: 'ready', value: { confirmFileCount: 5000, confirmBytes: 2 * 1024 ** 3 },
+      revision: 1, writable: true,
+    }
+    const listeners = new Set<() => void>()
+    const form = {
+      getSnapshot: () => snapshot,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      mutate: async (ops: readonly FormOp[]) => {
+        await gate
+        const value = { ...snapshot.value }
+        for (const op of ops) value[op.path[0]!] = op.value
+        snapshot = { ...snapshot, value, revision: 2 }
+        for (const listener of [...listeners]) listener()
+        return true
+      },
+    }
+    const root = createRoot(document.getElementById('root')!)
+    try {
+      await act(async () => {
+        root.render(React.createElement(SafeZoneSettings as never, { dependencies: { form: form as never } }))
+      })
+      const count = document.querySelector<HTMLInputElement>('#dsd-confirmFileCount')!
+      await changeValue(act, count, '3')
+      const save = [...document.querySelectorAll('button')].find((button) => button.textContent === '保存')!
+      await act(async () => { save.click() })
+      await changeValue(act, count, '8')
+      await act(async () => { release() })
+
+      expect(count.value, 'the newer draft survives the write answer').toBe('8')
+      expect(document.body.textContent).toContain('保存期间还有新的修改尚未提交')
+    } finally {
+      release()
+      await act(async () => { root.unmount() })
+
+    }
+  })
+})
+
