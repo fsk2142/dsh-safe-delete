@@ -4,7 +4,7 @@
  * @module dsh-safe-delete/client
  */
 import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { FocusEvent, ReactElement, ReactNode } from 'react'
+import type { FocusEvent, KeyboardEvent, ReactElement, ReactNode } from 'react'
 
 import en from '../../locale/en.json'
 import zh from '../../locale/zh.json'
@@ -62,7 +62,7 @@ function isEmptyRecord(record: Record<string, unknown>): boolean {
 }
 
 function showFocusOutline(event: FocusEvent<HTMLElement>): void {
-  event.currentTarget.style.outline = '2px solid var(--dsw-alias-state-business-primary)'
+  event.currentTarget.style.outline = '2px solid var(--dsw-alias-state-business-primary, Highlight)'
   event.currentTarget.style.outlineOffset = '2px'
 }
 
@@ -88,6 +88,144 @@ function readNamespaceFromPayload(payload: unknown): { value: Record<string, unk
   return pickNamespace(payload)
 }
 
+function ShieldIcon(): ReactElement {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+      <path d="m9 12 2 2 4-4" />
+    </svg>
+  )
+}
+
+function RefreshIcon(): ReactElement {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+      <path d="M21 3v5h-5" />
+    </svg>
+  )
+}
+
+function ChevronIcon(): ReactElement {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <polyline points="9 6 15 12 9 18" />
+    </svg>
+  )
+}
+
+function SettingsGroupCard({
+  id,
+  icon,
+  title,
+  subtitle,
+  badge,
+  open,
+  onToggle,
+  children,
+}: {
+  id: string
+  icon: ReactNode
+  title: string
+  subtitle: string
+  badge?: ReactNode
+  open: boolean
+  onToggle: () => void
+  children: ReactNode
+}): ReactElement {
+  const bodyWrapRef = useRef<HTMLDivElement | null>(null)
+  const headerId = `dsd-${id}-hdr`
+  const bodyId = `dsd-${id}-body`
+
+  useEffect(() => {
+    const el = bodyWrapRef.current as (HTMLDivElement & { inert?: boolean }) | null
+    if (el !== null) {
+      el.inert = !open
+    }
+  }, [open])
+
+  const handleKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        onToggle()
+      }
+    },
+    [onToggle],
+  )
+
+  return (
+    <div className="dsd-card">
+      <div
+        id={headerId}
+        role="button"
+        tabIndex={0}
+        aria-expanded={open}
+        aria-controls={bodyId}
+        className="dsd-card-hdr"
+        onClick={onToggle}
+        onKeyDown={handleKeyDown}
+      >
+        <div className="dsd-card-hdr-left">
+          <span className="dsd-card-icon" aria-hidden="true">
+            {icon}
+          </span>
+          <div className="dsd-card-title-wrap">
+            <div className="dsd-card-title">{title}</div>
+            <div className="dsd-card-subtitle">{subtitle}</div>
+          </div>
+        </div>
+        <div className="dsd-card-hdr-right">
+          {badge ?? null}
+          <span className="dsd-chevron" data-open={open ? '1' : '0'} aria-hidden="true">
+            <ChevronIcon />
+          </span>
+        </div>
+      </div>
+      <div
+        ref={bodyWrapRef}
+        id={bodyId}
+        role="region"
+        aria-labelledby={headerId}
+        aria-hidden={!open ? true : undefined}
+        className="dsd-card-body-wrap"
+        data-open={open ? '1' : '0'}
+      >
+        <div className="dsd-card-body-inner">
+          <div className="dsd-card-body-pad">{children}</div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 class SettingsBoundary extends Component<{ fallback: string; children: ReactNode }, { failed: boolean }> {
   override state = { failed: false }
   static getDerivedStateFromError(): { failed: boolean } {
@@ -105,7 +243,15 @@ class SettingsBoundary extends Component<{ fallback: string; children: ReactNode
   }
 }
 
-function UpdateCheckRow({ t }: { t: Translate }): ReactElement {
+function UpdateCheckCard({
+  t,
+  open,
+  onToggle,
+}: {
+  t: Translate
+  open: boolean
+  onToggle: () => void
+}): ReactElement {
   const [result, setResult] = useState<UpdateCheckResult | undefined>(undefined)
   const [checking, setChecking] = useState<boolean>(false)
   const [copied, setCopied] = useState<boolean>(false)
@@ -173,49 +319,58 @@ function UpdateCheckRow({ t }: { t: Translate }): ReactElement {
         : t('updateSourceHint')
 
   return (
-    <div className="dsd-row dsd-row--last">
-      <div className="dsd-row-info">
-        <div className="dsd-row-label">
-          <span>{t('updateRowTitle')}</span>
-          {badge}
+    <SettingsGroupCard
+      id="version"
+      icon={<RefreshIcon />}
+      title={t('versionGroupTitle')}
+      subtitle={t('versionGroupDesc')}
+      badge={badge}
+      open={open}
+      onToggle={onToggle}
+    >
+      <div className="dsd-row dsd-row--last">
+        <div className="dsd-row-info">
+          <div className="dsd-row-label">
+            <span>{t('updateRowTitle')}</span>
+          </div>
+          <div className="dsd-row-desc">{desc}</div>
         </div>
-        <div className="dsd-row-desc">{desc}</div>
-      </div>
-      <div className="dsd-row-control">
-        <div className="dsd-control-group">
-          {result?.status === 'update' ? (
+        <div className="dsd-row-control">
+          <div className="dsd-control-group">
+            {result?.status === 'update' ? (
+              <button
+                type="button"
+                className="dsd-btn dsd-btn--primary"
+                onFocus={showFocusOutline}
+                onBlur={clearFocusOutline}
+                onClick={handleOpen}
+              >
+                {t('openRelease')}
+              </button>
+            ) : null}
             <button
               type="button"
-              className="dsd-btn dsd-btn--primary"
+              className="dsd-btn"
               onFocus={showFocusOutline}
               onBlur={clearFocusOutline}
-              onClick={handleOpen}
+              onClick={handleCopy}
             >
-              {t('openRelease')}
+              {copied ? t('copied') : t('copyUpdateUrl')}
             </button>
-          ) : null}
-          <button
-            type="button"
-            className="dsd-btn"
-            onFocus={showFocusOutline}
-            onBlur={clearFocusOutline}
-            onClick={handleCopy}
-          >
-            {copied ? t('copied') : t('copyUpdateUrl')}
-          </button>
-          <button
-            type="button"
-            className="dsd-btn"
-            disabled={checking}
-            onFocus={showFocusOutline}
-            onBlur={clearFocusOutline}
-            onClick={handleCheck}
-          >
-            {checking ? t('checkingUpdate') : t('checkUpdateNow')}
-          </button>
+            <button
+              type="button"
+              className="dsd-btn"
+              disabled={checking}
+              onFocus={showFocusOutline}
+              onBlur={clearFocusOutline}
+              onClick={handleCheck}
+            >
+              {checking ? t('checkingUpdate') : t('checkUpdateNow')}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    </SettingsGroupCard>
   )
 }
 
@@ -249,10 +404,34 @@ function SafeZoneSettingsBody({
   const [saving, setSaving] = useState<boolean>(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [notice, setNotice] = useState<string | undefined>(undefined)
+  const [openGroups, setOpenGroups] = useState<{ thresholds: boolean; version: boolean }>({
+    thresholds: true,
+    version: true,
+  })
   const valuesRef = useRef(values)
   valuesRef.current = values
   const aliveRef = useRef<boolean>(true)
   const sectionRef = useRef<HTMLElement | null>(null)
+  const pendingFocusKeyRef = useRef<string | undefined>(undefined)
+
+  const toggleThresholds = useCallback(() => {
+    setOpenGroups((prev) => ({ ...prev, thresholds: !prev.thresholds }))
+  }, [])
+
+  const toggleVersion = useCallback(() => {
+    setOpenGroups((prev) => ({ ...prev, version: !prev.version }))
+  }, [])
+
+  // 子组件 SettingsGroupCard 的 useEffect 先于父组件执行，此时 inert 已解除，focus() 在真实浏览器中可生效
+  useEffect(() => {
+    if (!openGroups.thresholds || pendingFocusKeyRef.current === undefined) return
+    const key = pendingFocusKeyRef.current
+    pendingFocusKeyRef.current = undefined
+    const invalidInput = sectionRef.current?.querySelector<HTMLInputElement>(`#dsd-${key}`)
+    if (invalidInput !== null && invalidInput !== undefined && typeof invalidInput.focus === 'function') {
+      invalidInput.focus()
+    }
+  }, [openGroups.thresholds, errors])
 
   useEffect(() => {
     aliveRef.current = true
@@ -330,30 +509,45 @@ function SafeZoneSettingsBody({
     }
   }, [form, remote, t])
 
-  const setDraft = useCallback((key: string, raw: string) => {
-    const prev = valuesRef.current
-    const next: Record<string, unknown> = { ...prev, [`${key}.draft`]: raw }
-    const spec = FIELD_BY_KEY.get(key as 'confirmFileCount' | 'confirmBytes')
-    if (spec?.kind === 'bytes' && prev[`${key}.unit`] === undefined) {
-      // 用户仅编辑数字时锁定当前自然单位，避免保存回读后单位跳变
-      next[`${key}.unit`] = unitOf(spec, prev)
-    }
-    valuesRef.current = next
-    setValues(next)
-    setErrors((prevErr) => {
-      if (prevErr[key] === undefined) return prevErr
-      const nextErr = { ...prevErr }
-      delete nextErr[key]
-      return nextErr
-    })
-  }, [])
+  const clearFieldError = useCallback(
+    (key: string) => {
+      setErrors((prevErr) => {
+        if (prevErr[key] === undefined) return prevErr
+        const nextErr = { ...prevErr }
+        delete nextErr[key]
+        return nextErr
+      })
+      setNotice((prev) => (prev === t('invalidFields') ? undefined : prev))
+    },
+    [t],
+  )
 
-  const setUnit = useCallback((key: string, unit: 'MB' | 'GB') => {
-    const prev = valuesRef.current
-    const next: Record<string, unknown> = { ...prev, [`${key}.unit`]: unit }
-    valuesRef.current = next
-    setValues(next)
-  }, [])
+  const setDraft = useCallback(
+    (key: string, raw: string) => {
+      const prev = valuesRef.current
+      const next: Record<string, unknown> = { ...prev, [`${key}.draft`]: raw }
+      const spec = FIELD_BY_KEY.get(key as 'confirmFileCount' | 'confirmBytes')
+      if (spec?.kind === 'bytes' && prev[`${key}.unit`] === undefined) {
+        // 用户仅编辑数字时锁定当前自然单位，避免保存回读后单位跳变
+        next[`${key}.unit`] = unitOf(spec, prev)
+      }
+      valuesRef.current = next
+      setValues(next)
+      clearFieldError(key)
+    },
+    [clearFieldError],
+  )
+
+  const setUnit = useCallback(
+    (key: string, unit: 'MB' | 'GB') => {
+      const prev = valuesRef.current
+      const next: Record<string, unknown> = { ...prev, [`${key}.unit`]: unit }
+      valuesRef.current = next
+      setValues(next)
+      clearFieldError(key)
+    },
+    [clearFieldError],
+  )
 
   const save = useCallback(async () => {
     const activeForm = dependencies?.form ?? capturedForm
@@ -385,9 +579,12 @@ function SafeZoneSettingsBody({
       }
     }
 
-    if (Object.keys(nextErrors).length > 0) {
+    const firstInvalidKey = Object.keys(nextErrors)[0]
+    if (firstInvalidKey !== undefined) {
+      pendingFocusKeyRef.current = firstInvalidKey
       setErrors(nextErrors)
       setNotice(t('invalidFields'))
+      setOpenGroups((prev) => (prev.thresholds ? prev : { ...prev, thresholds: true }))
       return
     }
 
@@ -493,8 +690,13 @@ function SafeZoneSettingsBody({
   return (
     <section ref={sectionRef} aria-label={t('settingsTitle')} className="dsd-root">
       <header className="dsd-header">
-        <h3 className="dsd-title">{t('settingsTitle')}</h3>
-        <p className="dsd-subtitle">{t('restartNotice')}</p>
+        <div className="dsd-header-main">
+          <h3 className="dsd-title">{t('settingsTitle')}</h3>
+          <p className="dsd-subtitle">{t('restartNotice')}</p>
+        </div>
+        <span className="dsd-badge dsd-badge--accent">
+          {t('currentVersionLabel', { version: PLUGIN_VERSION })}
+        </span>
       </header>
 
       {loading ? (
@@ -507,69 +709,82 @@ function SafeZoneSettingsBody({
             </div>
           ) : null}
 
-          {FIELDS.map((spec) => {
-            const val = displayValueOf(spec, values)
-            const unit = unitOf(spec, values)
-            const err = errors[spec.key]
-            return (
-              <div key={spec.key} className="dsd-row">
-                <div className="dsd-row-info">
-                  <label htmlFor={`dsd-${spec.key}`} className="dsd-row-label">
-                    {t(spec.label)}
-                  </label>
-                  <div className="dsd-row-desc">{t(spec.hint)}</div>
-                </div>
-                <div className="dsd-row-control">
-                  <div className="dsd-control-group">
-                    <input
-                      id={`dsd-${spec.key}`}
-                      type="text"
-                      className="dsd-input"
-                      value={val}
-                      aria-label={t(spec.label)}
-                      aria-invalid={err !== undefined}
-                      onFocus={showFocusOutline}
-                      onBlur={clearFocusOutline}
-                      onChange={(e) => setDraft(spec.key, e.target.value)}
-                    />
-                    {spec.kind === 'bytes' ? (
-                      <select
-                        className="dsd-select"
-                        value={unit}
-                        aria-label={t('bytesUnitLabel', { label: t(spec.label) })}
+          <SettingsGroupCard
+            id="thresholds"
+            icon={<ShieldIcon />}
+            title={t('thresholdsGroupTitle')}
+            subtitle={t('thresholdsGroupDesc')}
+            badge={dirty ? <span className="dsd-badge dsd-badge--accent">{t('unsavedBadge')}</span> : undefined}
+            open={openGroups.thresholds}
+            onToggle={toggleThresholds}
+          >
+            {FIELDS.map((spec, idx) => {
+              const val = displayValueOf(spec, values)
+              const unit = unitOf(spec, values)
+              const err = errors[spec.key]
+              const errId = `dsd-${spec.key}-err`
+              const isLast = idx === FIELDS.length - 1
+              return (
+                <div key={spec.key} className={isLast ? 'dsd-row dsd-row--last' : 'dsd-row'}>
+                  <div className="dsd-row-info">
+                    <label htmlFor={`dsd-${spec.key}`} className="dsd-row-label">
+                      {t(spec.label)}
+                    </label>
+                    <div className="dsd-row-desc">{t(spec.hint)}</div>
+                  </div>
+                  <div className="dsd-row-control">
+                    <div className="dsd-control-group">
+                      <input
+                        id={`dsd-${spec.key}`}
+                        type="text"
+                        className="dsd-input"
+                        value={val}
+                        aria-label={t(spec.label)}
+                        aria-invalid={err !== undefined}
+                        aria-describedby={err !== undefined ? errId : undefined}
                         onFocus={showFocusOutline}
                         onBlur={clearFocusOutline}
-                        onChange={(e) => setUnit(spec.key, e.target.value === 'MB' ? 'MB' : 'GB')}
-                      >
-                        <option value="GB">GB</option>
-                        <option value="MB">MB</option>
-                      </select>
+                        onChange={(e) => setDraft(spec.key, e.target.value)}
+                      />
+                      {spec.kind === 'bytes' ? (
+                        <select
+                          className="dsd-select"
+                          value={unit}
+                          aria-label={t('bytesUnitLabel', { label: t(spec.label) })}
+                          onFocus={showFocusOutline}
+                          onBlur={clearFocusOutline}
+                          onChange={(e) => setUnit(spec.key, e.target.value === 'MB' ? 'MB' : 'GB')}
+                        >
+                          <option value="GB">GB</option>
+                          <option value="MB">MB</option>
+                        </select>
+                      ) : null}
+                    </div>
+                    {err !== undefined ? (
+                      <small id={errId} role="alert" className="dsd-error">
+                        {err}
+                      </small>
                     ) : null}
                   </div>
-                  {err !== undefined ? (
-                    <small role="alert" className="dsd-error">
-                      {err}
-                    </small>
-                  ) : null}
                 </div>
-              </div>
-            )
-          })}
+              )
+            })}
 
-          {dirty ? (
-            <div className="dsd-actions">
-              <button
-                type="button"
-                className="dsd-btn dsd-btn--primary"
-                disabled={saving}
-                onFocus={showFocusOutline}
-                onBlur={clearFocusOutline}
-                onClick={save}
-              >
-                {saving ? t('saving') : t('save')}
-              </button>
-            </div>
-          ) : null}
+            {dirty ? (
+              <div className="dsd-actions">
+                <button
+                  type="button"
+                  className="dsd-btn dsd-btn--primary"
+                  disabled={saving}
+                  onFocus={showFocusOutline}
+                  onBlur={clearFocusOutline}
+                  onClick={save}
+                >
+                  {saving ? t('saving') : t('save')}
+                </button>
+              </div>
+            ) : null}
+          </SettingsGroupCard>
 
           {notice !== undefined ? (
             <div role="status" className="dsd-status">
@@ -577,7 +792,7 @@ function SafeZoneSettingsBody({
             </div>
           ) : null}
 
-          <UpdateCheckRow t={t} />
+          <UpdateCheckCard t={t} open={openGroups.version} onToggle={toggleVersion} />
         </>
       )}
     </section>

@@ -1,12 +1,17 @@
 {
   "meta": {
-    "title": "Safe Delete (dsh-safe-delete)",
+    "title": "Safe Delete",
     "description": "Reversible deletion guard for DeepSeek Harness: intercepts shell deletes, protects boot files, and moves all deletions to the system recycle bin.",
     "detail": "docs/DETAIL.md"
   },
   "settingsTitle": "Safe Delete Settings",
   "settingsSummary": "Safe Delete Settings",
   "restartNotice": "Restart DSH after saving for changes to take effect.",
+  "thresholdsGroupTitle": "Confirmation Thresholds",
+  "thresholdsGroupDesc": "Ask for confirmation when a single deletion exceeds these limits",
+  "unsavedBadge": "Unsaved",
+  "versionGroupTitle": "Version & Updates",
+  "versionGroupDesc": "Check GitHub Releases for new versions and copy release links",
   "loading": "Loading configuration…",
   "remoteUnavailable": "This host does not expose remote.settings; edit cordis.patch.yml instead.",
   "readFailed": "Failed to read configuration: {error}",

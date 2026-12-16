@@ -18,11 +18,18 @@ function sliceAfter(text: string, marker: string, length = 600): string {
   return text.slice(at, at + length)
 }
 
+function sliceRuleBlock(text: string, marker: string): string {
+  const at = text.indexOf(marker)
+  if (at < 0) throw new Error(`form-metrics anchor not found: ${marker}`)
+  const end = text.indexOf('}', at)
+  return end < 0 ? text.slice(at) : text.slice(at, end + 1)
+}
+
 describe('settings form layout', () => {
   it('mounts the settings card with a borderless dsd-root container backed by css.ts', () => {
     expect(source).toContain('className="dsd-root"')
     const rootRule = sliceAfter(cssSource, '.dsd-root {', 200)
-    expect(rootRule).toContain('color: var(--dsw-alias-label-primary)')
+    expect(rootRule).toContain('color: var(--dsw-alias-label-primary, CanvasText)')
     expect(rootRule, '顶层容器不应画冗余外框').not.toMatch(/\bborder:/)
   })
 
@@ -30,22 +37,22 @@ describe('settings form layout', () => {
     const rowRule = sliceAfter(cssSource, '.dsd-row {', 260)
     expect(rowRule).toContain('display: flex')
     expect(rowRule).toContain('justify-content: space-between')
-    expect(rowRule).toContain('border-bottom: 1px solid var(--dsw-alias-border-l1)')
+    expect(rowRule).toContain('border-bottom: 1px solid var(--dsw-alias-border-l1, GrayText)')
 
     const descRule = sliceAfter(cssSource, '.dsd-row-desc {', 200)
     expect(descRule).toContain('font-size: 11.5px')
-    expect(descRule).toContain('var(--dsw-alias-label-tertiary)')
+    expect(descRule).toContain('var(--dsw-alias-label-tertiary, CanvasText)')
   })
 
   it('styles compact 30px/8px inputs and selects with --dsw-alias-border-l2 and primary buttons', () => {
     const controlRule = sliceAfter(cssSource, '.dsd-input,\n.dsd-select {', 360)
     expect(controlRule).toContain('height: 30px')
     expect(controlRule).toContain('border-radius: 8px')
-    expect(controlRule).toContain('1px solid var(--dsw-alias-border-l2)')
+    expect(controlRule).toContain('1px solid var(--dsw-alias-border-l2, GrayText)')
 
-    const primaryBtn = sliceAfter(cssSource, '.dsd-btn--primary {', 260)
-    expect(primaryBtn).toContain('var(--dsw-alias-button-primary-fill)')
-    expect(primaryBtn).toContain('var(--dsw-alias-label-primary-foreground)')
+    const primaryBtn = sliceRuleBlock(cssSource, '.dsd-btn--primary {')
+    expect(primaryBtn).toContain('var(--dsw-alias-button-primary-fill, Highlight)')
+    expect(primaryBtn).toContain('var(--dsw-alias-label-primary-foreground, Canvas)')
   })
 
   it('uses zero hardcoded hex or rgb colors across client css and component', () => {
@@ -58,7 +65,7 @@ describe('keyboard focus is visible', () => {
   it('draws a host-token focus outline on focus and clears it on blur', () => {
     const show = sliceAfter(source, 'function showFocusOutline', 240)
     expect(show, '焦点轮廓必须使用宿主主题变量而非硬编码色值').toContain(
-      "outline = '2px solid var(--dsw-alias-state-business-primary)'",
+      "outline = '2px solid var(--dsw-alias-state-business-primary, Highlight)'",
     )
     expect(show).toContain('outlineOffset')
 

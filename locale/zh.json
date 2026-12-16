@@ -1,12 +1,17 @@
 {
   "meta": {
-    "title": "安全删除 (dsh-safe-delete)",
+    "title": "安全删除",
     "description": "DSH 删除的撤销层：拦截裸 shell 删除并保护启动关键文件，所有删除统一移入系统回收站，可在系统回收站中还原。",
     "detail": "docs/DETAIL.md"
   },
   "settingsTitle": "安全删除设置",
   "settingsSummary": "安全删除设置",
   "restartNotice": "保存后需重启 DSH 生效。",
+  "thresholdsGroupTitle": "安全确认阈值",
+  "thresholdsGroupDesc": "单次删除超过条目数或体积上限时弹出确认卡片",
+  "unsavedBadge": "未保存",
+  "versionGroupTitle": "版本与更新",
+  "versionGroupDesc": "检测 GitHub Releases 新版本并快速获取更新链接",
   "loading": "正在读取配置…",
   "remoteUnavailable": "这个宿主没有暴露设置接口（remote.settings 不可用），配置请改用 cordis.patch.yml。",
   "readFailed": "读取配置失败：{error}",

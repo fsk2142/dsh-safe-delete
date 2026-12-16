@@ -29,7 +29,8 @@ const fakeReact = {
   useState: (initial) => {
     const override = stateQueue[stateIndex]
     stateIndex += 1
-    return override !== undefined ? override : [initial, () => {}]
+    if (override !== undefined) return override
+    return [typeof initial === 'function' ? initial() : initial, () => {}]
   },
   useEffect: () => {},
   useCallback: (fn) => fn,
@@ -117,47 +118,25 @@ const problems = []
 const Form = moduleExports['SafeZoneSettings']
 
 console.log('=== 1. describe() 形状：{ namespaces: [{ ns, value, revision }] } ===')
-// 用真实形状喂进去：身份字段是 ns。
+// 与 SafeZoneSettingsBody 的 7 个 useState 对齐：values, revision, loading, saving, errors, notice, openGroups
 stateQueue = [
   [
     {
-      ns: 'dsh-safe-delete',
-      value: {
-        // 只剩两项：容量字段已从产品移除（见 src/config.ts 的说明）。
-        confirmFileCount: 5000,
-        confirmBytes: 2147483648,
-      },
-      revision: 7,
+      // 只剩两项：容量字段已从产品移除（见 src/config.ts 的说明）。
+      confirmFileCount: 5000,
+      confirmBytes: 2147483648,
     },
+    () => {},
   ],
-  ['ready', () => {}],
-  ['', () => {}],
+  [7, () => {}],
   [false, () => {}],
   [false, () => {}],
   [{}, () => {}],
   [undefined, () => {}],
+  [{ thresholds: true, version: true }, () => {}],
 ]
 stateIndex = 0
 
-// 用真实的 describe 返回形状：对象包 namespaces
-const describePayload = {
-  writable: true,
-  hasDocument: true,
-  namespaces: [
-    {
-      ns: 'dsh-safe-delete',
-      autoGenerate: true,
-      value: {
-        confirmFileCount: 5000,
-        confirmBytes: 2147483648,
-      },
-      revision: 7,
-    },
-    { ns: 'other-plugin', value: { x: 1 }, revision: 1 },
-  ],
-}
-
-// 直接验证 pickNamespace 的行为：通过组件读到值来间接验证。
 // 这里手动复现组件里的调用：values 是组件内部状态，所以改为检查渲染结果。
 const tree = Form({})
 const text = collectText(tree)
@@ -198,11 +177,11 @@ const checks = [
   // 变量名可能随重构改变（remote / activeRemote / settingsRemote），
   // 关键是**三参数形状**：命名空间、ops 数组、修订号。
   /*
-     * 2026-11-04 第 24 次审查 R24-6：原来的 `\??` 只容忍可选链 `?`，
-     * 不容忍 TS 非空断言 `!`（`remote.mutate!(`）。`81d29f7` 引入 `!` 之后
-     * 这条检查变成误报 —— 而它自己就是门禁的一部分。
-     */
-    ['mutate(ns, ops, revision) 三参数', /\w*mote\s*[!?]?\.mutate!?\(NAMESPACE, ops, revision\)/],
+   * 2026-11-04 第 24 次审查 R24-6：原来的 `\??` 只容忍可选链 `?`，
+   * 不容忍 TS 非空断言 `!`（`remote.mutate!(`）。`81d29f7` 引入 `!` 之后
+   * 这条检查变成误报 —— 而它自己就是门禁的一部分。
+   */
+  ['mutate(ns, ops, revision) 三参数', /\w*mote\s*[!?]?\.mutate!?\(NAMESPACE, ops, revision\)/],
   ['ops 形如 {op, path, value}', /op: 'set' as const/],
   /*
    * 这条原来写死 `unwrapRemote(result)` —— 而客户端给它的失败文案补了第二个参数

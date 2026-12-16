@@ -31,6 +31,18 @@ describe('client page styles (src/client/css.ts)', () => {
     expect(clientSrc).not.toMatch(/\brgba?\(/i)
   })
 
+  it('gives every DSH alias token a system-color fallback for older hosts', () => {
+    const usages = [...PAGE_CSS.matchAll(/var\((--dsw-alias-[a-z0-9-]+)([,)])/g)]
+    expect(usages.length).toBeGreaterThan(0)
+    const withoutFallback = [...new Set(usages.filter((m) => m[2] !== ',').map((m) => m[1]))]
+    expect(withoutFallback).toEqual([])
+
+    const clientSrc = readFileSync('src/client/index.tsx', 'utf8')
+    for (const match of clientSrc.matchAll(/var\((--dsw-alias-[a-z0-9-]+)([,)])/g)) {
+      expect(match[2], `inline style ${match[1]} should carry a fallback`).toBe(',')
+    }
+  })
+
   it('injects the style tag idempotently and cleans up when all mounts release', () => {
     const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>')
     try {
