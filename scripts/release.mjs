@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 发版：算版本号 → 重建产物 → 提交 → 打 tag → 推送 → 建 GitHub Release。
+ * 发版：算版本号 → 写版本与重建 → 提交发版 commit → clean-tree gate → 打 tag → 推送 → 建 GitHub Release。
  *
  * ## 为什么要有这个脚本
  *
@@ -149,21 +149,45 @@ function restoreReleaseOutputs(backup) {
   }
 }
 
-/** 版本写入 + gate 是一个本地事务：任一失败都恢复原产物。 */
-function writeVersionAndGate() {
+/**
+ * 版本写入 + 重建 + 发版提交 + gate 是一个本地事务。
+ *
+ * gate 的报告只在 **clean working tree** 上有效（`gate.mjs` 会拒绝 dirty 报告）。
+ * 因此不能写回版本后直接跑 gate：那会让 package.json 处于已修改状态，gate 必然失败。
+ * 正确顺序是先把版本号与重建后的 lib 提交为发版 commit，再在该 commit 上跑 gate。
+ * 任一环节失败都 `git reset --hard` 回起始提交，恢复 package.json 与 lib。
+ *
+ * @param {string} tag 目标 tag（如 `v1.1.0`）。
+ */
+function writeVersionCommitAndGate(tag) {
+  const startHead = run(["git", "rev-parse", "HEAD"]);
   const backup = snapshotReleaseOutputs();
   try {
     run(["node", "scripts/next-version.mjs", "--write"]);
     console.log("已写回 package.json");
+    runPnpm(["build"]);
+    stageReleaseFiles();
+    run(["git", "commit", "-m", `chore(release): ${tag}`]);
+    console.log(`已提交发版版本 ${tag}，开始 clean-tree gate`);
     runPnpm(["gate"]);
   } catch (error) {
+    let restoredWithBackup = false;
     try {
-      restoreReleaseOutputs(backup);
-      console.error("gate / 版本写入失败，已回滚 package.json 与 lib/。");
-    } catch (rollbackError) {
-      throw new Error(
-        `发版失败且回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
-      );
+      run(["git", "reset", "--hard", startHead]);
+    } catch (resetError) {
+      try {
+        restoreReleaseOutputs(backup);
+        restoredWithBackup = true;
+      } catch (rollbackError) {
+        throw new Error(
+          `发版失败且回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}（git reset 错误：${resetError instanceof Error ? resetError.message : String(resetError)}）`,
+        );
+      }
+    }
+    if (restoredWithBackup) {
+      console.error("gate / 版本写入失败，git reset 失败，已用备份恢复 package.json 与 lib/。");
+    } else {
+      console.error(`gate / 版本写入失败，已回滚发版提交到 ${startHead.slice(0, 12)}（package.json 与 lib/ 已恢复）。`);
     }
     throw error;
   } finally {
@@ -386,10 +410,12 @@ async function main() {
     prevTag = "";
   }
 
-  // 2–3. 写版本号并跑完整 gate；失败时恢复 package.json 与 lib/。
+  // 2–3. 写版本号、重建、提交发版 commit，并在 clean tree 上跑完整 gate；
+  // 失败时 reset 回起始提交并恢复 package.json 与 lib/。
   // gate 已包含 build、typecheck、测试、隐私审计、文档一致、死代码、拦截链、
   // 设置契约、变异检查、对抗/误伤探针与客户端渲染，不能在这里退化成半套检查。
-  writeVersionAndGate();
+  const tag = `v${next.next}`;
+  writeVersionCommitAndGate(tag);
 
   /*
    * ## 所有本地检查必须在**任何远程写**之前完成（SD-14）
@@ -397,11 +423,8 @@ async function main() {
    * 下面这一段是全脚本唯一会改远端的地方。它之前的所有步骤
    * （算版本、重建、typecheck、test）都只影响本地。
    */
-  // 4. 提交 + 打 tag + 推送。
-  const tag = `v${next.next}`;
-  stageReleaseFiles();
-  run(["git", "commit", "-m", `chore(release): ${tag}`]);
-  run(["git", "tag", tag]);
+  // 4. 打 tag + 推送（发版提交已在 writeVersionCommitAndGate 中完成）。
+  run(["git", "tag", "-a", tag, "-m", tag]);
   run(releasePushArgs(tag));
   console.log(`已推送 ${tag}`);
 

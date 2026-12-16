@@ -127,9 +127,9 @@ node scripts/sync-install.mjs
 发版用 `node scripts/release.mjs --note "..."`。脚本会：
 
 1. 计算并写回版本号；
-2. 跑完整 `pnpm gate`；
-3. 只暂存 `package.json` 与 `lib/`（不会吞入探针或本地笔记）；
-4. 提交、打 annotated tag、推送；
+2. 重建产物，并只暂存 `package.json` 与 `lib/`（不会吞入探针或本地笔记），提交 `chore(release)` 发版 commit；
+3. 在该 clean-tree commit 上跑完整 `pnpm gate`；失败则回滚本地发版 commit；
+4. 打 annotated tag、推送；
 5. 创建 GitHub Release；没有 token 时明确跳过 Release。
 
 ## 8. 修改前必看

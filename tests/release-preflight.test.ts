@@ -47,12 +47,20 @@ beforeEach(() => {
   git(['remote', 'add', 'origin', remote])
   git(['push', '--quiet', 'origin', 'main:main'])
 
-  const shim = `
+const shim = `
 const fs = require('node:fs')
+const { execFileSync } = require('node:child_process')
 const args = process.argv.slice(2)
 fs.appendFileSync(process.env.COMMAND_LOG, JSON.stringify(args) + '\\n')
+if (args[0] === 'build') {
+  fs.writeFileSync('lib/index.js', 'new build\\n')
+}
 if (args[0] === 'gate') {
-  fs.appendFileSync('lib/index.js', 'gate build\\n')
+  const status = execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).trim()
+  if (status !== '') {
+    console.error('shim gate refused dirty tree: ' + status)
+    process.exit(1)
+  }
   if (process.env.FAIL_GATE === '1') process.exit(1)
 }
 `
@@ -125,7 +133,7 @@ describe('release preflight and transactional gate', () => {
     expect(result.status, output).not.toBe(0)
     expect(output).toMatch(/tag.*存在|存在.*tag/i)
     expect(JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).version).toBe('1.0.0')
-    expect(readFileSync(join(repo, 'lib', 'index.js'), 'utf8')).toBe('old build\n')
+    expect(readFileSync(join(repo, 'lib', 'index.js'), 'utf8').replace(/\r\n/g, '\n')).toBe('old build\n')
     expect(existsSync(commandLog)).toBe(false)
   })
 
@@ -176,7 +184,7 @@ describe('release preflight and transactional gate', () => {
     expect(result.status, output).not.toBe(0)
     expect(output).toMatch(/gate|回滚|rollback/i)
     expect(JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).version).toBe('1.0.0')
-    expect(readFileSync(join(repo, 'lib', 'index.js'), 'utf8')).toBe('old build\n')
+    expect(readFileSync(join(repo, 'lib', 'index.js'), 'utf8').replace(/\r\n/g, '\n')).toBe('old build\n')
     expect(git(['status', '--porcelain'])).toBe('')
     expect(git(['tag', '--list'])).toBe('')
   })
@@ -223,5 +231,15 @@ console.log(JSON.stringify(mod.releasePushArgs('v1.2.3')))
     expect(refs).toContain('refs/tags/v1.0.1')
     expect(refs).not.toContain('refs/tags/v9.9.9')
     expect(readFileSync(commandLog, 'utf8')).toContain('["gate"]')
+    expect(git(['status', '--porcelain'])).toBe('')
+    expect(git(['log', '-1', '--pretty=%s'])).toBe('chore(release): v1.0.1')
+    expect(readFileSync(join(repo, 'lib', 'index.js'), 'utf8')).toBe('new build\n')
+    expect(execFileSync('git', ['cat-file', '-t', 'v1.0.1'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('tag')
+
+    const commands = readFileSync(commandLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as string[])
+    expect(commands.map((command) => command[0])).toEqual(['build', 'gate'])
   })
 })
